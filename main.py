@@ -1,67 +1,86 @@
 import asyncio
+import os
 import re
 import time
 from typing import Any, Callable, Awaitable
 import httpx
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, FileResponse, Response
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="Ramadevi Food Products · Pincode Service Checker")
 
 CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 CACHE_TTL = 86400  # 24 hours
-
-
-class CheckRequest(BaseModel):
-    origin: str | None = Field(default="")
-    destinations: list[str] = Field(..., min_length=1, max_length=50)
-    services: list[str] | None = None
+MAX_CONCURRENT_CHECKS = 8
 
 
 def _clean_html(raw: str) -> str:
-    text = re.sub(r"<[^>]+>", " ", raw)
-    text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&#8377;", "₹")
+    text = re.sub(r"<script\b[^>]*>.*?</script>", " ", raw, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<style\b[^>]*>.*?</style>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = (
+        text.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&#8377;", "₹")
+        .replace("&rarr;", "→")
+        .replace("&#8594;", "→")
+    )
     return re.sub(r"\s+", " ", text).strip()
 
 
 def _parse_carrier_details(clean_text: str, carrier_label: str, aliases: list[str]) -> dict[str, Any]:
-    """Extracts clean service mode, COD availability, and SLA from pincoderadar text."""
+    """Extracts serviceability, service mode, COD availability, and ETA from cleaned text."""
     snippet = ""
     for alias in aliases:
         for m in re.finditer(re.escape(alias), clean_text, re.IGNORECASE):
-            # Look slightly before and after the carrier name so "Serviceable" / "COD" / "SLA" are captured
-            start = max(0, m.start() - 35)
-            candidate = clean_text[start : min(len(clean_text), m.start() + 240)]
+            start = max(0, m.start() - 60)
+            candidate = clean_text[start : min(len(clean_text), m.end() + 260)]
             low_c = candidate.lower()
-            if any(k in low_c for k in ("serviceable", "cod", "cash on delivery", "sla", "prepaid", "delivery")):
+            if any(k in low_c for k in ("serviceable", "cod", "cash on delivery", "sla", "prepaid", "delivery", "tat", "oda")):
                 snippet = candidate
                 break
         if snippet:
             break
 
     if not snippet:
-        snippet = clean_text[:240]
+        for alias in aliases:
+            m = re.search(re.escape(alias), clean_text, re.IGNORECASE)
+            if m:
+                start = max(0, m.start() - 60)
+                snippet = clean_text[start : min(len(clean_text), m.end() + 260)]
+                break
 
-    low = snippet.lower()
+    low = (snippet or clean_text).lower()
     serviceable: bool | None = None
-    if any(w in low for w in ("not serviceable", "unserviceable", "non-serviceable", "not available", "no service")):
+
+    if any(
+        w in low
+        for w in (
+            "not serviceable",
+            "unserviceable",
+            "non-serviceable",
+            "not available",
+            "no service",
+            "currently not serviceable",
+        )
+    ):
         serviceable = False
-    elif "serviceable" in low or "available" in low or "supported" in low:
+    elif any(w in low for w in ("serviceable", "available", "supported", "100% pincode reach", "100% service")):
         serviceable = True
 
     mode_match = re.search(
-        r"(?:Delhivery|Blue Dart|DTDC|India Post(?:\s*\(Speed Post\))?)\s+([A-Za-z0-9\s/\-\(\)&]+?)(?=\s*(?:Serviceable|Not Serviceable|Unserviceable|✅|❌|Cash On Delivery|COD|Estimated|Delivery SLA|SLA|$))",
+        r"(?:Delhivery|Blue Dart|DTDC|India Post(?:\s*\(Speed Post\))?|India Post|Speed Post)\s+([A-Za-z0-9\s/\-\(\)&]+?)(?=\s*(?:Serviceable|Not Serviceable|Unserviceable|✅|❌|Cash On Delivery|COD|Estimated|Delivery SLA|SLA|ODA|$))",
         snippet,
         re.IGNORECASE,
     )
     service_mode = mode_match.group(1).strip(" :-→•|") if mode_match else ""
-    if service_mode.lower() in {"pin", "pincode", "serviceability", "rate calculator"}:
+    if service_mode.lower() in {"pin", "pincode", "serviceability", "rate calculator", "pri™ score", "i™ score"}:
         service_mode = ""
 
     cod_info = ""
     cod_match = re.search(
-        r"(?:Cash On Delivery\s*\(COD\)|COD)\s*:\s*([A-Za-z0-9₹,\s\(\)\-]+?)(?=\s*(?:Estimated|Delivery|SLA|Transit|✅|❌|$))",
+        r"(?:Cash On Delivery\s*\(COD\)|COD)\s*:\s*([A-Za-z0-9₹,\s\(\)\-]+?)(?=\s*(?:Estimated|Delivery|SLA|Transit|ODA|✅|❌|$))",
         snippet,
         re.IGNORECASE,
     )
@@ -69,12 +88,12 @@ def _parse_carrier_details(clean_text: str, carrier_label: str, aliases: list[st
         cod_info = cod_match.group(1).strip(" :-•")
     elif "prepaid only" in low:
         cod_info = "Prepaid Only"
-    elif "cod" in low and ("supported" in low or "available" in low or "yes" in low):
+    elif "cod" in low and any(x in low for x in ("supported", "available", "yes", "✅")):
         cod_info = "COD Available"
 
     sla_info = ""
     sla_match = re.search(
-        r"(?:Estimated Delivery(?:\s*SLA)?|Delivery SLA|SLA)\s*:\s*([0-9\-–to\s]+(?:days?|hrs?|hours?)?)",
+        r"(?:Estimated Delivery(?:\s*SLA)?|Delivery SLA|SLA|TAT)\s*:\s*([0-9\-–to\s]+(?:days?|hrs?|hours?)?)",
         snippet,
         re.IGNORECASE,
     )
@@ -99,13 +118,21 @@ def _parse_carrier_details(clean_text: str, carrier_label: str, aliases: list[st
     elif serviceable is False:
         readable_summary = f"Not serviceable via {carrier_label}"
     else:
-        readable_summary = f"Check live status for {carrier_label}"
+        readable_summary = f"No live status returned for {carrier_label}"
 
     return {
         "serviceable": serviceable,
         "short_label": "Serviceable" if serviceable is True else ("Not Serviceable" if serviceable is False else "Check Details"),
         "summary": readable_summary,
-        "highlights": [p for p in [service_mode, f"COD: {cod_info}" if cod_info else "", f"Est. {sla_info}" if sla_info else ""] if p],
+        "highlights": [
+            p
+            for p in [
+                service_mode,
+                f"COD: {cod_info}" if cod_info else "",
+                f"Est. {sla_info}" if sla_info else "",
+            ]
+            if p
+        ],
     }
 
 
@@ -113,7 +140,8 @@ async def _fetch_pincode_radar(pin: str, client: httpx.AsyncClient) -> tuple[int
     url = "https://www.pincoderadar.in/tools/pincode-serviceability"
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/html, */*;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
         "Referer": "https://www.pincoderadar.in/tools/pincode-serviceability",
     }
     try:
@@ -131,12 +159,12 @@ async def check_radar_carrier(
     aliases: list[str],
 ) -> dict[str, Any]:
     status_code, clean_text, err = await _fetch_pincode_radar(destination, client)
-    if err or status_code != 200:
+    if err or status_code != 200 or not clean_text:
         return {
             "status": "manual_check",
             "serviceable": None,
             "short_label": "Unavailable",
-            "summary": f"Could not verify {carrier_label} right now",
+            "summary": f"Could not reach serviceability source for {carrier_label}",
             "highlights": [],
         }
 
@@ -169,63 +197,103 @@ async def check_indiapost(origin: str, destination: str, client: httpx.AsyncClie
     )
 
 
+def _interpret_maruti_payload(raw_text: str) -> dict[str, Any] | None:
+    stripped = (raw_text or "").strip()
+    if not stripped or stripped in {"0", "-1"}:
+        return None
+
+    low = stripped.lower()
+    if any(
+        w in low
+        for w in (
+            "not serviceable",
+            "unserviceable",
+            "non-serviceable",
+            "we regret to inform you that this route is currently not serviceable",
+            '"serviceable":false',
+            '"serviceable": false',
+        )
+    ):
+        return {
+            "status": "checked",
+            "serviceable": False,
+            "short_label": "Not Serviceable",
+            "summary": "Not serviceable via Shree Maruti network",
+            "highlights": [],
+        }
+
+    if any(
+        k in low
+        for k in (
+            '"serviceable":true',
+            '"serviceable": true',
+            '"success":true',
+            '"success": true',
+            '"status":"success"',
+            '"status": "success"',
+            "serviceable",
+            "branch",
+            "hub",
+            "pincode",
+        )
+    ):
+        if "page not found" not in low and "invalid action" not in low and "<!doctype html>" not in low:
+            return {
+                "status": "checked",
+                "serviceable": True,
+                "short_label": "Serviceable",
+                "summary": "Covered under Shree Maruti network",
+                "highlights": ["Network Active"],
+            }
+
+    return None
+
+
 async def check_shree_maruti(origin: str, destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
     url = "https://shreemaruti.com/wp-admin/admin-ajax.php"
-    params = {
+    payload = {
         "action": "sm_api",
         "ep": "network",
         "pincode": destination,
         "pin": destination,
     }
     if origin:
-        params["origin"] = origin
-        params["destination"] = destination
+        payload["origin"] = origin
+        payload["destination"] = destination
 
     headers = {
-        "User-Agent": "Mozilla/5.0",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept": "application/json, text/plain, */*",
+        "X-Requested-With": "XMLHttpRequest",
+        "Origin": "https://shreemaruti.com",
         "Referer": "https://shreemaruti.com/",
     }
+
     try:
-        resp = await client.get(url, params=params, headers=headers)
-        if resp.status_code != 200:
-            return {
-                "status": "manual_check",
-                "serviceable": None,
-                "short_label": "Portal Check",
-                "summary": "Direct check blocked by carrier gateway (verify on Shree Maruti portal)",
-                "highlights": ["Requires portal session"],
-            }
-        raw_str = resp.text.lower()
-        if any(w in raw_str for w in ("not serviceable", "unserviceable", '"serviceable":false', '"serviceable": false')):
-            return {
-                "status": "checked",
-                "serviceable": False,
-                "short_label": "Not Serviceable",
-                "summary": "Not serviceable via Shree Maruti network",
-                "highlights": [],
-            }
-        if any(w in raw_str for w in ("serviceable", '"serviceable":true', '"serviceable": true', "branch", "center")):
-            return {
-                "status": "checked",
-                "serviceable": True,
-                "short_label": "Serviceable",
-                "summary": "Covered under Shree Maruti branch network",
-                "highlights": ["Network Active"],
-            }
+        resp = await client.post(url, data=payload, headers=headers)
+        parsed = _interpret_maruti_payload(resp.text)
+        if parsed:
+            return parsed
+
+        resp_get = await client.get(url, params=payload, headers=headers)
+        parsed_get = _interpret_maruti_payload(resp_get.text)
+        if parsed_get:
+            return parsed_get
+
+        code = resp.status_code if resp.status_code != 200 else resp_get.status_code
         return {
             "status": "manual_check",
             "serviceable": None,
             "short_label": "Portal Check",
-            "summary": "Verify pincode directly on Shree Maruti network locator",
-            "highlights": [],
+            "summary": f"Shree Maruti API did not return public pin data (HTTP {code})",
+            "highlights": ["Verify on Shree Maruti portal"],
         }
     except Exception:
         return {
             "status": "manual_check",
             "serviceable": None,
             "short_label": "Unavailable",
-            "summary": "Could not reach Shree Maruti network service",
+            "summary": "Could not reach Shree Maruti network endpoint",
             "highlights": [],
         }
 
@@ -331,7 +399,7 @@ SERVICE_CATALOG: list[dict[str, Any]] = [
         "id": "shree_maruti",
         "name": "Shree Maruti",
         "tag": "Regional Network",
-        "status_note": "Configured · Direct Network Check",
+        "status_note": "AJAX Check · POST & GET",
         "handler": check_shree_maruti,
     },
     {
@@ -344,6 +412,24 @@ SERVICE_CATALOG: list[dict[str, Any]] = [
 ]
 
 SERVICE_MAP: dict[str, dict[str, Any]] = {s["id"]: s for s in SERVICE_CATALOG}
+
+
+class CheckRequest(BaseModel):
+    origin: str | None = Field(default="")
+    destinations: list[str] = Field(..., min_length=1, max_length=50)
+    services: list[str] | None = None
+
+
+@app.get("/rdp-logo")
+async def rdp_logo():
+    logo_path = "RDP_logo_animation_v5.webp"
+    if os.path.exists(logo_path):
+        return FileResponse(logo_path, media_type="image/webp")
+    svg = """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+      <circle cx="32" cy="32" r="30" fill="#F4A300"/>
+      <text x="32" y="39" text-anchor="middle" font-family="sans-serif" font-size="22" font-weight="800" fill="#360B18">RDP</text>
+    </svg>"""
+    return Response(content=svg, media_type="image/svg+xml")
 
 
 async def resolve_pincode_area(pincode: str, client: httpx.AsyncClient) -> str:
@@ -381,6 +467,7 @@ async def evaluate_single_destination(
     destination: str,
     selected_services: list[dict[str, Any]],
     client: httpx.AsyncClient,
+    semaphore: asyncio.Semaphore,
 ) -> dict[str, Any]:
     cache_key = (origin or "ANY", destination)
     now = time.time()
@@ -401,8 +488,10 @@ async def evaluate_single_destination(
             services_output.append({**cached_by_id[sid], "from_cache": True})
             continue
 
-        fn: Callable[[str, str, httpx.AsyncClient], Awaitable[dict[str, Any]]] = svc["handler"]
-        outcome = await fn(origin, destination, client)
+        async with semaphore:
+            fn: Callable[[str, str, httpx.AsyncClient], Awaitable[dict[str, Any]]] = svc["handler"]
+            outcome = await fn(origin, destination, client)
+
         entry = {
             "id": sid,
             "name": svc["name"],
@@ -452,10 +541,11 @@ async def check_route(req: CheckRequest):
     if not selected_services:
         selected_services = SERVICE_CATALOG
 
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_CHECKS)
+    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
         origin_area = await resolve_pincode_area(origin, client) if origin else ""
         tasks = [
-            evaluate_single_destination(origin, dest, selected_services, client)
+            evaluate_single_destination(origin, dest, selected_services, client, semaphore)
             for dest in clean_dests
         ]
         results = await asyncio.gather(*tasks)
@@ -484,43 +574,56 @@ async def index():
   <style>
     body { font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif; }
     .brand-serif { font-family: 'Playfair Display', Georgia, serif; }
+    @keyframes pulseLogo {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.06); opacity: 0.85; }
+    }
+    .logo-buffer { animation: pulseLogo 1.4s ease-in-out infinite; }
   </style>
 </head>
 <body class="bg-[#FAF7F5] text-[#23171B] min-h-screen antialiased">
 
-  <!-- Compact Maroon Brand Header -->
-  <header class="relative overflow-hidden bg-gradient-to-r from-[#61182E] via-[#4D1224] to-[#360B18] text-white py-3.5 px-4 sm:px-8 shadow-sm">
-    <div class="max-w-7xl mx-auto flex items-center justify-between gap-4">
-      <div class="flex items-center gap-3">
-        <div class="h-9 w-9 rounded-full bg-[#D89B28] text-[#360B18] flex items-center justify-center brand-serif text-base font-bold shrink-0">
-          R
+  <!-- Compact Maroon Brand Header (No overflow-hidden so dropdown is never clipped) -->
+  <header class="relative z-40 bg-gradient-to-r from-[#61182E] via-[#4D1224] to-[#360B18] text-white py-3 px-4 sm:px-6 shadow-sm">
+    <div class="max-w-[1400px] mx-auto flex items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <!-- Ramadevi Badge + RDP Logo -->
+        <div class="flex items-center -space-x-2 shrink-0">
+          <div class="h-9 w-9 rounded-full bg-[#D89B28] text-[#360B18] flex items-center justify-center brand-serif text-base font-bold ring-2 ring-[#4D1224] z-10">
+            R
+          </div>
+          <img
+            src="/rdp-logo"
+            alt="RDP Logo"
+            class="h-9 w-9 rounded-full object-cover bg-white ring-2 ring-[#4D1224]"
+          />
         </div>
-        <div class="flex items-baseline gap-2.5 flex-wrap">
-          <h1 class="brand-serif text-base sm:text-lg font-semibold tracking-tight text-white">
+        <div class="flex items-baseline gap-2 flex-wrap min-w-0">
+          <h1 class="brand-serif text-base sm:text-lg font-semibold tracking-tight text-white truncate">
             Ramadevi Food Products
           </h1>
-          <span class="text-[11px] text-[#F3C88B] font-medium">
+          <span class="text-[11px] text-[#F3C88B] font-medium whitespace-nowrap">
             Pincode Service Checker
           </span>
         </div>
       </div>
 
-      <!-- Expandable Carriers Status Drawer Trigger -->
-      <div class="relative shrink-0">
+      <!-- Expandable Carriers Status Dropdown (High z-50 above everything) -->
+      <div class="relative z-50 shrink-0">
         <button
           id="carriers-status-btn"
           type="button"
           onclick="toggleCarriersDrawer()"
-          class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-medium text-white transition cursor-pointer"
+          class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[#6E2239] hover:bg-[#7D2942] border border-white/20 text-xs font-medium text-white shadow-xs transition cursor-pointer"
         >
           <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
           <span>Configured: 6 Carriers Live</span>
-          <span id="drawer-chevron" class="text-white/70 text-[10px] transition-transform">▼</span>
+          <span id="drawer-chevron" class="text-white/80 text-[10px] transition-transform">▼</span>
         </button>
 
         <div
           id="carriers-drawer"
-          class="hidden absolute right-0 mt-2 w-72 sm:w-80 rounded-2xl bg-white text-slate-900 shadow-xl border border-[#EADFE2] p-4 z-30 space-y-2.5"
+          class="hidden fixed sm:absolute right-3 sm:right-0 mt-2 w-[calc(100vw-24px)] sm:w-80 rounded-2xl bg-white text-slate-900 shadow-2xl border border-[#EADFE2] p-4 z-50 space-y-2.5"
         >
           <div class="flex items-center justify-between border-b border-slate-100 pb-2">
             <span class="text-xs font-bold uppercase tracking-wider text-[#5A162B]">Active Courier Integrations</span>
@@ -532,44 +635,50 @@ async def index():
     </div>
   </header>
 
-  <!-- Left Entry + Right 2x2 Results Workspace -->
-  <main class="max-w-7xl mx-auto px-4 sm:px-8 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+  <!-- 35% Left / 65% Right Workspace -->
+  <main class="max-w-[1400px] mx-auto px-4 sm:px-6 py-5 flex flex-col lg:flex-row gap-5 items-start">
 
-    <!-- LEFT COLUMN: Pincode Entry & Courier Selection -->
-    <section class="lg:col-span-5 bg-white rounded-3xl border border-[#EDE3E6] shadow-[0_10px_30px_-15px_rgba(77,18,36,0.12)] p-5 sm:p-6 space-y-5">
+    <!-- LEFT COLUMN (35% on desktop): Pincode Entry & Courier Selection -->
+    <section class="w-full lg:w-[35%] shrink-0 min-w-0 bg-white rounded-2xl border border-[#EDE3E6] shadow-[0_8px_24px_-12px_rgba(77,18,36,0.12)] p-4 sm:p-5 space-y-4">
 
-      <!-- Optional Origin Pincode -->
+      <!-- Optional Origin Pincode with Location Pin -->
       <div>
         <label for="origin" class="block text-[11px] font-bold uppercase tracking-wider text-[#5A162B] mb-1.5">
           Origin Pincode <span class="text-slate-400 font-normal normal-case">(Optional)</span>
         </label>
-        <input
-          id="origin"
-          type="text"
-          inputmode="numeric"
-          maxlength="6"
-          placeholder="e.g. 516001 (leave blank if not needed)"
-          onkeydown="if(event.key==='Enter') runCheck()"
-          class="w-full h-11 px-3.5 rounded-xl bg-[#FAF6F7] border border-[#E5D6DA] text-sm font-medium tracking-wider text-[#23171B] placeholder:text-slate-400 placeholder:tracking-normal focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#5A162B]/25 focus:border-[#5A162B] transition"
-        />
+        <div class="relative">
+          <span class="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm text-[#8C5B69] pointer-events-none">📍</span>
+          <input
+            id="origin"
+            type="text"
+            inputmode="numeric"
+            maxlength="6"
+            placeholder="e.g. 516001 (optional)"
+            onkeydown="if(event.key==='Enter') runCheck()"
+            class="w-full h-10 pl-9 pr-3.5 rounded-xl bg-[#FAF6F7] border border-[#E5D6DA] text-sm font-medium tracking-wider text-[#23171B] placeholder:text-slate-400 placeholder:tracking-normal focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#5A162B]/25 focus:border-[#5A162B] transition"
+          />
+        </div>
       </div>
 
-      <!-- Destination Pincode(s) Input -->
+      <!-- Destination Pincode(s) Input with Location Pin & Exact Helper Text Below -->
       <div>
         <label for="destination-input" class="block text-[11px] font-bold uppercase tracking-wider text-[#5A162B] mb-1.5">
           Destination Pincode(s)
         </label>
-        <input
-          id="destination-input"
-          type="text"
-          inputmode="text"
-          value="516360"
-          placeholder="e.g. 516360 or 516360, 516001"
-          onkeydown="if(event.key==='Enter') runCheck()"
-          class="w-full h-12 px-3.5 rounded-xl bg-[#FAF6F7] border border-[#E5D6DA] text-sm font-semibold tracking-wider text-[#23171B] placeholder:text-slate-400 placeholder:tracking-normal focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#5A162B]/25 focus:border-[#5A162B] transition"
-        />
-        <p class="mt-1.5 text-[11px] text-slate-400">
-          Enter one 6-digit pincode or separate multiple pincodes with commas (no trailing comma).
+        <div class="relative">
+          <span class="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm text-[#8C5B69] pointer-events-none">📍</span>
+          <input
+            id="destination-input"
+            type="text"
+            inputmode="text"
+            value="516360"
+            placeholder="e.g. 516360 or 516360, 516001"
+            onkeydown="if(event.key==='Enter') runCheck()"
+            class="w-full h-11 pl-9 pr-3.5 rounded-xl bg-[#FAF6F7] border border-[#E5D6DA] text-sm font-semibold tracking-wider text-[#23171B] placeholder:text-slate-400 placeholder:tracking-normal focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#5A162B]/25 focus:border-[#5A162B] transition"
+          />
+        </div>
+        <p class="mt-1.5 text-[11px] text-slate-500 leading-snug">
+          Enter valid 6-digit pincode(s) separated by commas, without empty entries or trailing commas.
         </p>
       </div>
 
@@ -578,13 +687,13 @@ async def index():
         id="submit-btn"
         type="button"
         onclick="runCheck()"
-        class="w-full h-12 px-5 rounded-xl bg-[#5A162B] hover:bg-[#471021] disabled:opacity-50 text-white text-sm font-semibold shadow-sm transition cursor-pointer"
+        class="w-full h-11 px-4 rounded-xl bg-[#5A162B] hover:bg-[#471021] disabled:opacity-50 text-white text-sm font-semibold shadow-xs transition cursor-pointer"
       >
-        <span id="btn-label">Check Serviceability</span>
+        <span id="btn-label">Check 6 Couriers</span>
       </button>
 
       <!-- Couriers to Check Selector -->
-      <div class="pt-4 border-t border-[#F2E9EC] space-y-3">
+      <div class="pt-3.5 border-t border-[#F2E9EC] space-y-2.5">
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <span class="text-xs font-bold text-[#23171B]">Couriers to check</span>
@@ -615,16 +724,22 @@ async def index():
       </div>
     </section>
 
-    <!-- RIGHT COLUMN: Route Summary + 2x2 Cards / Multi-PIN Table -->
-    <section class="lg:col-span-7 space-y-4">
-      <div id="route-summary" class="hidden bg-white rounded-2xl border border-[#EDE3E6] px-5 py-3.5 flex flex-wrap items-center justify-between gap-2 shadow-2xs">
-        <div id="summary-text" class="flex flex-wrap items-center gap-2 text-xs sm:text-sm text-slate-700"></div>
-        <span id="sum-dest-count" class="text-[11px] font-semibold px-3 py-1 rounded-full bg-[#F6F0F2] text-[#5A162B]"></span>
+    <!-- RIGHT COLUMN (65% on desktop): Route Summary + 2x2 Cards / Multi-PIN Table -->
+    <section class="w-full lg:w-[65%] flex-1 min-w-0 space-y-4">
+      <div id="route-summary" class="hidden bg-white rounded-2xl border border-[#EDE3E6] px-4 py-3 flex flex-wrap items-center justify-between gap-2 shadow-2xs">
+        <div id="summary-text" class="flex flex-wrap items-center gap-2 text-xs sm:text-sm text-slate-700 min-w-0"></div>
+        <span id="sum-dest-count" class="text-[11px] font-semibold px-3 py-1 rounded-full bg-[#F6F0F2] text-[#5A162B] shrink-0"></span>
       </div>
 
-      <div id="results-area" class="space-y-4">
-        <div class="bg-white rounded-3xl border border-[#EDE3E6] p-8 text-center text-xs text-slate-400">
-          Enter a destination pincode on the left and click <strong class="text-[#5A162B]">Check Serviceability</strong> to view results here.
+      <div id="results-area" class="space-y-4 min-w-0">
+        <div class="bg-white rounded-2xl border border-[#EDE3E6] p-8 text-center space-y-2">
+          <div class="flex items-center justify-center gap-2">
+            <span class="h-8 w-8 rounded-full bg-[#D89B28] text-[#360B18] flex items-center justify-center brand-serif text-sm font-bold">R</span>
+            <img src="/rdp-logo" alt="RDP" class="h-8 w-8 rounded-full object-cover border border-[#EDE3E6]" />
+          </div>
+          <p class="text-xs text-slate-500">
+            Enter a destination pincode on the left and click <strong class="text-[#5A162B]">Check Couriers</strong> to view live serviceability.
+          </p>
         </div>
       </div>
     </section>
@@ -641,7 +756,7 @@ async def index():
       { id: "gms", name: "GMS", tag: "Courier & Gold", note: "Courier, Gold & Cargo" },
     ];
 
-    const RECENT_KEY = "ramadevi_psc_recent_v2";
+    const RECENT_KEY = "ramadevi_psc_recent_v4";
     let selectedIds = new Set(ALL_SERVICES.map(s => s.id));
 
     function renderDrawerList() {
@@ -681,7 +796,7 @@ async def index():
       container.innerHTML = ALL_SERVICES.map(svc => {
         const checked = selectedIds.has(svc.id);
         return `
-          <label class="flex items-center gap-2 px-3 py-2 rounded-xl border ${
+          <label class="flex items-center gap-2 px-2.5 py-2 rounded-xl border min-w-0 ${
             checked
               ? "border-[#5A162B] bg-[#5A162B] text-white shadow-2xs"
               : "border-[#E9DCE0] bg-[#FAF6F7] text-slate-700 hover:bg-[#F3EAED]"
@@ -782,16 +897,38 @@ async def index():
       `;
     }
 
-    // 2x2 grid for single destination check
+    function renderBufferingState(courierCount, pinCount) {
+      return `
+        <div class="bg-white rounded-2xl border border-[#EDE3E6] p-8 flex flex-col items-center justify-center text-center gap-3 shadow-2xs">
+          <div class="flex items-center justify-center gap-2.5 logo-buffer">
+            <div class="h-11 w-11 rounded-full bg-[#D89B28] text-[#360B18] flex items-center justify-center brand-serif text-lg font-bold shadow-sm">
+              R
+            </div>
+            <img
+              src="/rdp-logo"
+              alt="Ramadevi RDP"
+              class="h-11 w-11 rounded-full object-cover border border-[#EADDE1] shadow-sm"
+            />
+          </div>
+          <div class="space-y-1">
+            <p class="text-sm font-semibold text-[#5A162B]">Ramadevi Food Products</p>
+            <p class="text-xs text-slate-500">
+              Checking ${courierCount} courier(s) across ${pinCount} pincode(s)...
+            </p>
+          </div>
+        </div>
+      `;
+    }
+
     function renderTwoByTwoGrid(destResult, origin, originArea) {
       const area = document.getElementById("results-area");
       const cards = destResult.services.map((svc, idx) => `
-        <article class="bg-white rounded-2xl border border-[#EDE3E6] shadow-2xs p-4 flex flex-col justify-between gap-3 hover:border-[#D9C3CA] transition">
+        <article class="bg-white rounded-2xl border border-[#EDE3E6] shadow-2xs p-4 flex flex-col justify-between gap-3 hover:border-[#D9C3CA] transition min-w-0">
           <div class="space-y-2">
             <div class="flex items-start justify-between gap-2">
-              <div>
+              <div class="min-w-0">
                 <span class="text-[10px] font-semibold uppercase tracking-wider text-[#9A6E7B]">0${idx + 1} · ${svc.tag}</span>
-                <h2 class="text-sm font-bold text-[#23171B] mt-0.5">${svc.name}</h2>
+                <h2 class="text-sm font-bold text-[#23171B] mt-0.5 truncate">${svc.name}</h2>
               </div>
               ${statusBadge(svc)}
             </div>
@@ -818,7 +955,6 @@ async def index():
       `;
     }
 
-    // Table view when checking multiple destination pincodes
     function renderBulkTable(results, activeServices) {
       const area = document.getElementById("results-area");
       const headers = activeServices.map(s =>
@@ -852,7 +988,7 @@ async def index():
       }).join("");
 
       area.innerHTML = `
-        <div class="bg-white rounded-3xl border border-[#EDE3E6] shadow-xs overflow-hidden">
+        <div class="bg-white rounded-2xl border border-[#EDE3E6] shadow-xs overflow-hidden">
           <div class="px-5 py-3.5 border-b border-[#F2E9EC] flex items-center justify-between">
             <h2 class="text-sm font-bold text-[#23171B]">Multi-Pincode Serviceability Table</h2>
             <span class="text-xs font-medium text-slate-500">${results.length} destination pincodes</span>
@@ -891,7 +1027,6 @@ async def index():
         return;
       }
 
-      // Block trailing comma such as "516360,"
       if (/[,]\\s*$/.test(rawDestInput)) {
         errBanner.textContent = "Remove the trailing comma at the end, or enter another 6-digit pincode to check.";
         errBanner.classList.remove("hidden");
@@ -909,11 +1044,7 @@ async def index():
 
       btn.disabled = true;
       document.getElementById("btn-label").textContent = "Checking...";
-      document.getElementById("results-area").innerHTML = `
-        <div class="bg-white rounded-2xl border border-[#EDE3E6] p-6 text-xs text-slate-500 animate-pulse">
-          Checking ${selectedIds.size} selected courier(s) across ${destinations.length} pincode(s)...
-        </div>
-      `;
+      document.getElementById("results-area").innerHTML = renderBufferingState(selectedIds.size, destinations.length);
 
       try {
         const res = await fetch("/api/check", {
