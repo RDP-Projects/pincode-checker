@@ -17,36 +17,97 @@ class CheckRequest(BaseModel):
 
 
 async def check_dtdc(origin: str, destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
-    """Queries DTDC endpoint safely with fallback handling."""
+    """Queries DTDC ebooking backend serviceableDelivery endpoint."""
+    url = "https://ebookingbackend.dtdc.in/serviceableDelivery"
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.dtdc.com/",
+        "Origin": "https://www.dtdc.com",
+    }
     try:
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "application/json, text/plain, */*",
-        }
         resp = await client.get(
-            "https://www.dtdc.com/wp-json/custom/v1/dtdc-pincode/",
-            params={"origin": origin, "destination": destination},
+            url,
+            params={"src": origin, "dst": destination},
             headers=headers,
         )
-        if resp.status_code == 200 and "application/json" in resp.headers.get("content-type", ""):
-            data = resp.json()
+        if resp.status_code != 200:
             return {
-                "status": "checked",
-                "serviceable": bool(data),
-                "summary": "Endpoint responded — verify payload fields",
-                "meta": data,
+                "status": "manual_check",
+                "serviceable": None,
+                "summary": f"DTDC returned HTTP {resp.status_code}; verify manually",
+                "meta": {"fallback_url": "https://www.dtdc.com/support-service-guide/"},
             }
+
+        try:
+            data = resp.json()
+        except ValueError:
+            text_val = resp.text.strip().lower()
+            if "not serviceable" in text_val or "unserviceable" in text_val or text_val in {"false", "no", "0"}:
+                return {
+                    "status": "checked",
+                    "serviceable": False,
+                    "summary": f"Not serviceable ({resp.text.strip()[:120]})",
+                    "meta": {"raw": resp.text.strip()[:500]},
+                }
+            if "serviceable" in text_val or text_val in {"true", "yes", "1"}:
+                return {
+                    "status": "checked",
+                    "serviceable": True,
+                    "summary": f"Serviceable ({resp.text.strip()[:120]})",
+                    "meta": {"raw": resp.text.strip()[:500]},
+                }
+            return {
+                "status": "manual_check",
+                "serviceable": None,
+                "summary": f"Unexpected response format: {resp.text.strip()[:120]}",
+                "meta": {"fallback_url": "https://www.dtdc.com/support-service-guide/"},
+            }
+
+        payload_str = str(data).lower()
+        serviceable: bool | None = None
+
+        if isinstance(data, dict):
+            for key in ("serviceable", "isServiceable", "is_serviceable", "deliveryAvailable", "status"):
+                if key in data:
+                    val = data[key]
+                    if isinstance(val, bool):
+                        serviceable = val
+                        break
+                    if isinstance(val, str):
+                        low = val.strip().lower()
+                        if low in {"true", "yes", "y", "1", "serviceable", "available", "success"}:
+                            serviceable = True
+                            break
+                        if low in {"false", "no", "n", "0", "not serviceable", "unserviceable", "unavailable"}:
+                            serviceable = False
+                            break
+
+        if serviceable is None:
+            if any(term in payload_str for term in ("not serviceable", "unserviceable", "not_serviceable", '"serviceable": false', "'serviceable': false")):
+                serviceable = False
+            elif any(term in payload_str for term in ("serviceable", '"serviceable": true', "'serviceable': true", '"status": "ok"', '"status": "success"')):
+                serviceable = True
+
+        if serviceable is True:
+            summary = "Serviceable via DTDC"
+        elif serviceable is False:
+            summary = "Not serviceable via DTDC"
+        else:
+            summary = "Response received — check raw data"
+
         return {
-            "status": "manual_check",
-            "serviceable": None,
-            "summary": f"Upstream returned HTTP {resp.status_code}; verify via DTDC portal",
-            "meta": {"fallback_url": "https://www.dtdc.com/support-service-guide/"},
+            "status": "checked",
+            "serviceable": serviceable,
+            "summary": summary,
+            "meta": data,
         }
+
     except Exception as exc:
         return {
             "status": "manual_check",
             "serviceable": None,
-            "summary": "Could not reach DTDC endpoint automatically",
+            "summary": "Could not reach DTDC serviceability endpoint",
             "meta": {"error": str(exc), "fallback_url": "https://www.dtdc.com/support-service-guide/"},
         }
 
@@ -434,7 +495,6 @@ async def index():
       }
     }
 
-    // Initialize empty 5-card preview on load
     renderRecent();
     renderCards([
       { id: "dtdc", name: "DTDC", tag: "Primary Route Check", state: "active", serviceable: null, summary: "Enter origin and destination pincodes to check DTDC serviceability." },
