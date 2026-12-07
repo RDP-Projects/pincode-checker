@@ -10,8 +10,9 @@ from pydantic import BaseModel, Field
 
 app = FastAPI(title="Ramadevi Food Products · Pincode Service Checker")
 
-CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
 CACHE_TTL = 86400  # 24 hours
+CACHE_VERSION = "v2"
 MAX_CONCURRENT_CHECKS = 8
 
 
@@ -34,10 +35,24 @@ def _parse_carrier_details(clean_text: str, carrier_label: str, aliases: list[st
     snippet = ""
     for alias in aliases:
         for m in re.finditer(re.escape(alias), clean_text, re.IGNORECASE):
-            start = max(0, m.start() - 60)
-            candidate = clean_text[start : min(len(clean_text), m.end() + 260)]
+            start = max(0, m.start() - 80)
+            candidate = clean_text[start : min(len(clean_text), m.end() + 320)]
             low_c = candidate.lower()
-            if any(k in low_c for k in ("serviceable", "cod", "cash on delivery", "sla", "prepaid", "delivery", "tat", "oda")):
+            if any(
+                k in low_c
+                for k in (
+                    "serviceable",
+                    "cod",
+                    "cash on delivery",
+                    "sla",
+                    "prepaid",
+                    "delivery",
+                    "tat",
+                    "oda",
+                    "available",
+                    "days",
+                )
+            ):
                 snippet = candidate
                 break
         if snippet:
@@ -47,8 +62,8 @@ def _parse_carrier_details(clean_text: str, carrier_label: str, aliases: list[st
         for alias in aliases:
             m = re.search(re.escape(alias), clean_text, re.IGNORECASE)
             if m:
-                start = max(0, m.start() - 60)
-                snippet = clean_text[start : min(len(clean_text), m.end() + 260)]
+                start = max(0, m.start() - 80)
+                snippet = clean_text[start : min(len(clean_text), m.end() + 320)]
                 break
 
     low = (snippet or clean_text).lower()
@@ -63,10 +78,25 @@ def _parse_carrier_details(clean_text: str, carrier_label: str, aliases: list[st
             "not available",
             "no service",
             "currently not serviceable",
+            "unavailable",
         )
     ):
         serviceable = False
-    elif any(w in low for w in ("serviceable", "available", "supported", "100% pincode reach", "100% service")):
+    elif any(
+        w in low
+        for w in (
+            "serviceable",
+            "available",
+            "supported",
+            "cash on delivery",
+            "cod",
+            "prepaid",
+            "estimated delivery",
+            "delivery sla",
+            "100% pincode reach",
+            "100% service",
+        )
+    ):
         serviceable = True
 
     mode_match = re.search(
@@ -118,7 +148,8 @@ def _parse_carrier_details(clean_text: str, carrier_label: str, aliases: list[st
     elif serviceable is False:
         readable_summary = f"Not serviceable via {carrier_label}"
     else:
-        readable_summary = f"No live status returned for {carrier_label}"
+        clean_snip = re.sub(r"\s+", " ", snippet).strip()
+        readable_summary = clean_snip[:140] if clean_snip else f"No live status returned for {carrier_label}"
 
     return {
         "serviceable": serviceable,
@@ -469,7 +500,7 @@ async def evaluate_single_destination(
     client: httpx.AsyncClient,
     semaphore: asyncio.Semaphore,
 ) -> dict[str, Any]:
-    cache_key = (origin or "ANY", destination)
+    cache_key = (CACHE_VERSION, origin or "ANY", destination)
     now = time.time()
     cached_by_id: dict[str, dict[str, Any]] = {}
     was_cached = False
@@ -587,7 +618,6 @@ async def index():
   <header class="relative z-40 bg-gradient-to-r from-[#61182E] via-[#4D1224] to-[#360B18] text-white py-3 px-4 sm:px-6 shadow-sm">
     <div class="max-w-[1400px] mx-auto flex items-center justify-between gap-3">
       <div class="flex items-center gap-2.5 min-w-0">
-        <!-- Ramadevi Badge + RDP Logo -->
         <div class="flex items-center -space-x-2 shrink-0">
           <div class="h-9 w-9 rounded-full bg-[#D89B28] text-[#360B18] flex items-center justify-center brand-serif text-base font-bold ring-2 ring-[#4D1224] z-10">
             R
@@ -608,7 +638,7 @@ async def index():
         </div>
       </div>
 
-      <!-- Expandable Carriers Status Dropdown (High z-50 above everything) -->
+      <!-- Expandable Carriers Status Dropdown -->
       <div class="relative z-50 shrink-0">
         <button
           id="carriers-status-btn"
@@ -756,7 +786,7 @@ async def index():
       { id: "gms", name: "GMS", tag: "Courier & Gold", note: "Courier, Gold & Cargo" },
     ];
 
-    const RECENT_KEY = "ramadevi_psc_recent_v4";
+    const RECENT_KEY = "ramadevi_psc_recent_v5";
     let selectedIds = new Set(ALL_SERVICES.map(s => s.id));
 
     function renderDrawerList() {
@@ -881,7 +911,7 @@ async def index():
       if (svc.serviceable === false) {
         return `<span class="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 shrink-0">✕ Not Serviceable</span>`;
       }
-      return `<span class="inline-flex items-center text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 shrink-0">${svc.short_label || "Portal Check"}</span>`;
+      return `<span class="inline-flex items-center text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 shrink-0">${svc.short_label || "Check Details"}</span>`;
     }
 
     function renderHighlights(highlights) {
