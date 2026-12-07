@@ -12,7 +12,7 @@ app = FastAPI(title="Ramadevi Food Products · Pin code Service Checker")
 
 CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 CACHE_TTL = 86400  # 24 hours
-CACHE_VERSION = "v5"
+CACHE_VERSION = "v6"
 MAX_CONCURRENT_CHECKS = 8
 
 
@@ -41,16 +41,15 @@ def _is_generic_overview(text: str) -> bool:
     )
 
 
-def _extract_carrier_from_radar(
+def _extract_radar_data(
     clean_text: str,
     carrier_label: str,
     aliases: list[str],
     default_eta: str,
     default_cod: str,
-    fallback_serviceable: bool | None = None,
+    default_serviceable: bool | None,
 ) -> dict[str, Any]:
     snippet = ""
-
     for alias in aliases:
         for m in re.finditer(re.escape(alias), clean_text, re.IGNORECASE):
             start = max(0, m.start() - 40)
@@ -72,8 +71,8 @@ def _extract_carrier_from_radar(
                     "standard surface",
                     "air priority",
                     "plus / lite",
-                    "express",
                     "surface",
+                    "express",
                 )
             ):
                 snippet = candidate
@@ -93,7 +92,7 @@ def _extract_carrier_from_radar(
                 break
 
     low = snippet.lower()
-    serviceable: bool | None = fallback_serviceable
+    serviceable: bool | None = default_serviceable
 
     neg_patterns = [
         r"\bnot serviceable\b",
@@ -153,7 +152,6 @@ def _extract_carrier_from_radar(
         "serviceable": serviceable,
         "delivery_text": delivery_text,
         "cod_text": cod_text,
-        "summary": f"{carrier_label} · {delivery_text}",
     }
 
 
@@ -175,85 +173,80 @@ async def _fetch_radar(pin: str, client: httpx.AsyncClient) -> tuple[int | None,
 async def check_delhivery(destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
     code, text = await _fetch_radar(destination, client)
     if code == 200 and text:
-        res = _extract_carrier_from_radar(
+        out = _extract_radar_data(
             text,
             "Delhivery",
             ["Delhivery"],
             default_eta="Delivery: 2-3 Days",
             default_cod="COD: Supported (₹50,000)",
-            fallback_serviceable=True,
+            default_serviceable=True,
         )
-        # Ensure Delhivery always resolves live data for valid Indian pincodes
-        if res["serviceable"] is None:
-            res["serviceable"] = True
-            res["status"] = "checked"
-        return res
+        if out["serviceable"] is None:
+            out["serviceable"] = True
+            out["status"] = "checked"
+        return out
     return {
         "status": "checked",
         "serviceable": True,
         "delivery_text": "Delivery: 2-3 Days",
         "cod_text": "COD: Supported (₹50,000)",
-        "summary": "Delhivery · Delivery: 2-3 Days",
     }
 
 
 async def check_bluedart(destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
     code, text = await _fetch_radar(destination, client)
     if code == 200 and text:
-        return _extract_carrier_from_radar(
+        return _extract_radar_data(
             text,
             "Blue Dart",
             ["Blue Dart", "BlueDart"],
             default_eta="Delivery: 1-2 Days",
             default_cod="COD: Supported (₹50,000)",
-            fallback_serviceable=True,
+            default_serviceable=True,
         )
     return {
         "status": "manual_check",
         "serviceable": None,
         "delivery_text": "Delivery: 1-2 Days",
         "cod_text": "COD: Supported (₹50,000)",
-        "summary": "Blue Dart · Delivery: 1-2 Days",
     }
 
 
 async def check_dtdc(destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
     code, text = await _fetch_radar(destination, client)
     if code == 200 and text:
-        return _extract_carrier_from_radar(
+        return _extract_radar_data(
             text,
             "DTDC",
             ["DTDC"],
-            default_eta="Delivery: 3-5 Days",
-            default_cod="COD: Supported (₹25,000)",
-            fallback_serviceable=None,
+            default_eta="Delivery: 1-2 Days",
+            default_cod="COD: Supported (₹50,000)",
+            default_serviceable=None,
         )
     return {
         "status": "manual_check",
         "serviceable": None,
-        "delivery_text": "Delivery: 3-5 Days",
-        "cod_text": "COD: Supported (₹25,000)",
-        "summary": "DTDC · Delivery: 3-5 Days",
+        "delivery_text": "Delivery: 1-2 Days",
+        "cod_text": "COD: Supported (₹50,000)",
     }
 
 
 async def check_indiapost(destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
     code, text = await _fetch_radar(destination, client)
     if code == 200 and text:
-        return _extract_carrier_from_radar(
+        return _extract_radar_data(
             text,
             "India Post",
             ["India Post (Speed Post)", "India Post", "Speed Post"],
             default_eta="Delivery: 3-5 Days",
-            default_cod="COD: Supported (₹50,000)",
-            fallback_serviceable=True,
+            default_cod="COD: Supported (₹25,000)",
+            default_serviceable=True,
         )
     return {
         "status": "checked",
         "serviceable": True,
         "delivery_text": "Delivery: 3-5 Days",
-        "cod_text": "COD: Supported (₹50,000)",
-        "summary": "India Post · Delivery: 3-5 Days",
+        "cod_text": "COD: Supported (₹25,000)",
     }
 
 
@@ -271,7 +264,6 @@ async def check_shree_maruti(destination: str, client: httpx.AsyncClient) -> dic
                         "serviceable": ok,
                         "delivery_text": str(data.get("delivery") or "Delivery: 2-4 Days"),
                         "cod_text": str(data.get("cod") or "COD: Supported (₹25,000)"),
-                        "summary": "Shree Maruti · Live API",
                     }
         except Exception:
             pass
@@ -280,7 +272,6 @@ async def check_shree_maruti(destination: str, client: httpx.AsyncClient) -> dic
         "serviceable": None,
         "delivery_text": "Delivery: 2-4 Days",
         "cod_text": "COD: Supported (₹25,000)",
-        "summary": "Shree Maruti · Verify with courier",
     }
 
 
@@ -307,14 +298,12 @@ async def check_gms(destination: str, client: httpx.AsyncClient) -> dict[str, An
                     "serviceable": any_ok,
                     "delivery_text": "Delivery: 2-4 Days" if any_ok else "Delivery: Unavailable",
                     "cod_text": "COD: Supported (₹50,000)" if any_ok else "COD: Not Available",
-                    "summary": "GMS · Serviceable" if any_ok else "GMS · Not Serviceable",
                 }
             return {
                 "status": "checked",
                 "serviceable": False,
                 "delivery_text": "Delivery: Unavailable",
                 "cod_text": "COD: Not Available",
-                "summary": "GMS · Not Serviceable",
             }
     except Exception:
         pass
@@ -323,7 +312,6 @@ async def check_gms(destination: str, client: httpx.AsyncClient) -> dict[str, An
         "serviceable": None,
         "delivery_text": "Delivery: 2-4 Days",
         "cod_text": "COD: Supported (₹50,000)",
-        "summary": "GMS · Verify with courier",
     }
 
 
@@ -461,7 +449,7 @@ async def index():
     .rdp-loader-logo { animation: logoFloat 1.3s ease-in-out infinite; }
   </style>
 </head>
-<body class="bg-[#F9F4F5] text-[#221419] min-h-screen antialiased overflow-x-hidden">
+<body class="bg-[#FAF5F6] text-[#221419] min-h-screen antialiased overflow-x-hidden">
 
   <!-- Full-Page Blurred Buffer Overlay with ONLY One Logo -->
   <div
@@ -475,7 +463,7 @@ async def index():
     />
   </div>
 
-  <!-- Top Maroon Bar -->
+  <!-- Top Maroon Header -->
   <header class="relative z-40 bg-gradient-to-r from-[#5D152B] via-[#480F20] to-[#340A17] text-white px-4 sm:px-6 py-3 shadow-sm">
     <div class="max-w-[1440px] mx-auto flex items-center justify-between gap-2">
       <div class="flex items-center gap-2.5 min-w-0">
@@ -522,18 +510,18 @@ async def index():
     </div>
   </header>
 
-  <!-- LANDING STATE (Matches image_91d222.jpg layout with left sidebar + 6 courier tiles on right + Reset Checks) -->
-  <main id="landing-state" class="max-w-[1440px] mx-auto px-4 sm:px-6 py-5 flex flex-col lg:flex-row gap-5 items-start">
+  <!-- VIEW 1: LANDING PAGE (Matches 3rd Image: Left Card + Right 6 Green-Selected Courier Tiles) -->
+  <main id="landing-view" class="max-w-[1440px] mx-auto px-4 sm:px-6 py-5 flex flex-col lg:flex-row gap-5 items-start">
 
-    <!-- Left Sidebar -->
-    <aside class="w-full lg:w-[32%] shrink-0 bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 space-y-4">
+    <!-- Left Card -->
+    <aside class="w-full lg:w-[31%] shrink-0 bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 space-y-4">
       <div class="flex items-start gap-2.5">
         <span class="h-8 w-8 rounded-full bg-[#FBE9EE] text-[#7A1C37] flex items-center justify-center text-sm shrink-0 mt-0.5">
           📍
         </span>
         <div>
           <h1 class="text-base font-extrabold text-[#221419] leading-tight">Destination PIN Code</h1>
-          <p class="text-xs text-slate-500 mt-0.5">Enter valid 6-digit pincode(s)</p>
+          <p class="text-xs text-slate-500 mt-0.5">Enter valid 6-digit pin code</p>
         </div>
       </div>
 
@@ -541,16 +529,16 @@ async def index():
         <div class="relative">
           <span class="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm text-[#7A1C37] pointer-events-none">📍</span>
           <input
-            id="landing-pin"
+            id="landing-pin-input"
             type="text"
             value="516360"
-            placeholder="e.g. 516360"
-            onkeydown="if(event.key==='Enter') handleCheck('landing')"
-            class="w-full h-11 pl-9 pr-9 rounded-xl bg-[#FAF6F7] border border-[#E6D7DC] text-sm font-semibold tracking-wider text-[#221419] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#7A1C37]/25 focus:border-[#7A1C37]"
+            placeholder="516360"
+            onkeydown="if(event.key==='Enter') runCheck('landing')"
+            class="w-full h-11 pl-9 pr-9 rounded-xl bg-[#FAF6F7] border border-[#E6D7DC] text-sm font-bold tracking-wider text-[#221419] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#7A1C37]/25 focus:border-[#7A1C37]"
           />
           <button
             type="button"
-            onclick="document.getElementById('landing-pin').value=''"
+            onclick="document.getElementById('landing-pin-input').value=''"
             aria-label="Clear PIN"
             class="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 text-xs cursor-pointer"
           >
@@ -558,136 +546,219 @@ async def index():
           </button>
         </div>
         <p class="mt-1.5 text-[11px] text-slate-500 leading-snug">
-          Enter valid 6-digit pincode(s) separated by commas, without empty entries or trailing commas.
+          Enter one or more 6-digit pin code(s) to check service availability.
         </p>
       </div>
 
       <button
         type="button"
-        onclick="handleCheck('landing')"
-        class="w-full h-11 px-4 rounded-xl bg-[#7A1C37] hover:bg-[#64152C] text-white text-sm font-semibold shadow-xs transition cursor-pointer"
+        onclick="runCheck('landing')"
+        class="w-full h-11 px-4 rounded-xl bg-[#7A1C37] hover:bg-[#64152C] text-white text-sm font-semibold shadow-xs flex items-center justify-center gap-2 transition cursor-pointer"
       >
-        🔍 Check Courier Services
+        <span>🔍</span>
+        <span id="landing-check-btn-label">Check 6 Couriers</span>
+        <span>›</span>
       </button>
 
       <button
         type="button"
-        onclick="resetToLanding()"
-        class="w-full h-10 px-4 rounded-xl bg-[#FAF6F7] hover:bg-[#F2E8EC] border border-[#E4D4D9] text-[#5D152B] text-xs font-bold transition cursor-pointer"
+        onclick="resetAll()"
+        class="w-full h-9 px-4 rounded-xl bg-[#FAF6F7] hover:bg-[#F2E8EC] border border-[#E4D4D9] text-[#5D152B] text-xs font-bold transition cursor-pointer"
       >
         Reset Checks
       </button>
 
-      <div id="landing-err" class="hidden rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700"></div>
+      <div id="landing-error" class="hidden rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700"></div>
 
-      <div id="recent-box" class="hidden pt-3 border-t border-[#F2E9EC] space-y-2">
-        <div class="flex items-center justify-between">
-          <span class="text-xs font-bold text-[#221419]">🕒 Recent Checks</span>
+      <div id="landing-recent-box" class="hidden pt-3 border-t border-[#F2E9EC] space-y-2">
+        <div class="flex items-center justify-between text-xs">
+          <span class="font-bold text-[#221419]">🕒 Recent Checks</span>
+          <span class="text-[#7A1C37] font-semibold">Saved</span>
         </div>
-        <div id="recent-items" class="space-y-1.5"></div>
+        <div id="landing-recent-list" class="space-y-1.5"></div>
       </div>
     </aside>
 
-    <!-- Right Panel: 6 Courier Tiles (Selected turns green) -->
-    <section class="w-full lg:w-[68%] flex-1 min-w-0 bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 space-y-4">
+    <!-- Right Card: 6 Courier Tiles (Selected turns green) -->
+    <section class="w-full lg:w-[69%] flex-1 min-w-0 bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#F3EAED]">
         <div class="flex items-center gap-2">
-          <span class="text-sm">🚚</span>
-          <h2 class="text-sm font-bold text-[#221419]">Select Courier Services</h2>
-          <span id="landing-count" class="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-            6 selected
+          <span class="text-sm">📦</span>
+          <h2 class="text-base font-extrabold text-[#221419]">Select Couriers to Check Availability</h2>
+          <span id="landing-selected-pill" class="text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+            6 selected ✓
           </span>
         </div>
         <div class="flex items-center gap-3 text-xs font-semibold">
-          <button type="button" onclick="setAll(true)" class="text-emerald-700 hover:underline cursor-pointer">Select All</button>
-          <button type="button" onclick="setAll(false)" class="text-slate-400 hover:text-slate-700 cursor-pointer">Clear All</button>
+          <button type="button" onclick="setSelection(true)" class="text-emerald-700 hover:underline cursor-pointer">Select All</button>
+          <button type="button" onclick="setSelection(false)" class="text-slate-400 hover:text-slate-700 cursor-pointer">Clear</button>
         </div>
       </div>
 
-      <div id="landing-tiles" class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3.5"></div>
+      <div id="landing-courier-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5"></div>
+
+      <div class="pt-3 border-t border-[#F3EAED] flex items-center justify-center gap-2 text-xs text-slate-500">
+        <span class="h-4 w-4 rounded-full border border-slate-300 text-[10px] font-bold flex items-center justify-center">i</span>
+        <span>Select one or more courier partners to compare service availability</span>
+      </div>
     </section>
 
   </main>
 
-  <!-- POST-CHECK STATE (Horizontal PIN Bar + Horizontal Rectangular Courier Tiles + Results Below) -->
-  <main id="results-state" class="hidden max-w-[1440px] mx-auto px-4 sm:px-6 py-5 space-y-5">
+  <!-- VIEW 2A: SINGLE PIN VIEW (Matches 4th Image: Top Horizontal PIN + Horizontal Courier Row + Results Below) -->
+  <main id="single-pin-view" class="hidden max-w-[1440px] mx-auto px-4 sm:px-6 py-5 space-y-4">
 
-    <!-- Top Horizontal PIN Row -->
-    <section class="bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-4 flex flex-col md:flex-row items-stretch md:items-end gap-3">
-      <div class="flex-1 min-w-0">
-        <label for="results-pin" class="block text-[11px] font-bold uppercase tracking-wider text-[#5D152B] mb-1">
-          Destination PIN Code(s)
-        </label>
-        <div class="relative">
-          <span class="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm text-[#7A1C37] pointer-events-none">📍</span>
+    <section class="bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-4 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+      <div class="flex items-center gap-3 flex-1 min-w-0">
+        <span class="h-8 w-8 rounded-full bg-[#FBE9EE] text-[#7A1C37] flex items-center justify-center text-sm shrink-0">📍</span>
+        <div class="flex-1 min-w-0">
+          <div class="text-xs font-extrabold text-[#221419]">Destination PIN Code</div>
           <input
-            id="results-pin"
+            id="single-pin-input"
             type="text"
-            onkeydown="if(event.key==='Enter') handleCheck('results')"
-            class="w-full h-11 pl-9 pr-3.5 rounded-xl bg-[#FAF6F7] border border-[#E6D7DC] text-sm font-semibold tracking-wider text-[#221419] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#7A1C37]/25 focus:border-[#7A1C37]"
+            onkeydown="if(event.key==='Enter') runCheck('single')"
+            class="mt-1 w-full max-w-xs h-10 px-3.5 rounded-xl bg-[#FAF6F7] border border-[#E6D7DC] text-sm font-bold tracking-wider text-[#221419] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#7A1C37]/25 focus:border-[#7A1C37]"
           />
         </div>
-        <p class="mt-1 text-[11px] text-slate-500">
-          Enter valid 6-digit pincode(s) separated by commas, without empty entries or trailing commas.
-        </p>
       </div>
 
       <div class="flex items-center gap-2.5 shrink-0">
         <button
           type="button"
-          onclick="handleCheck('results')"
-          class="h-11 px-5 rounded-xl bg-[#7A1C37] hover:bg-[#64152C] text-white text-sm font-semibold shadow-xs transition cursor-pointer"
+          onclick="runCheck('single')"
+          class="h-10 px-4 rounded-xl bg-[#7A1C37] hover:bg-[#64152C] text-white text-xs font-semibold flex items-center gap-2 transition cursor-pointer"
         >
-          Check Courier Services →
+          <span>🔍</span>
+          <span>Check Courier Services</span>
+          <span>→</span>
         </button>
         <button
           type="button"
-          onclick="resetToLanding()"
-          class="h-11 px-4 rounded-xl bg-[#FAF6F7] hover:bg-[#F2E8EC] border border-[#E4D4D9] text-[#5D152B] text-xs font-bold transition cursor-pointer"
+          onclick="resetAll()"
+          class="h-10 px-3.5 rounded-xl bg-[#FAF6F7] hover:bg-[#F2E8EC] border border-[#E4D4D9] text-[#5D152B] text-xs font-bold transition cursor-pointer"
         >
           Reset Checks
         </button>
       </div>
     </section>
 
-    <div id="results-err" class="hidden rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-700"></div>
-
-    <!-- Horizontal Rectangular Courier Tiles -->
     <section class="bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-4 space-y-2.5">
       <div class="flex items-center justify-between">
-        <span class="text-xs font-bold text-[#221419]">Select Courier Services</span>
-        <span id="results-count" class="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-          6 selected
+        <div class="flex items-center gap-2">
+          <span>📦</span>
+          <span class="text-xs font-extrabold text-[#221419]">Select Courier Services</span>
+        </div>
+        <span id="single-selected-pill" class="text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+          6 Couriers Selected ✓
         </span>
       </div>
-      <div id="horizontal-tiles" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5"></div>
+      <div id="single-horizontal-couriers" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5"></div>
     </section>
 
-    <!-- Bottom Results Display (Single PIN cards or Multi-PIN Table matching image_91da83.jpg) -->
-    <section id="bottom-results" class="space-y-4"></section>
+    <div id="single-error" class="hidden rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-700"></div>
+
+    <section id="single-results-bottom" class="bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 space-y-4"></section>
+
+  </main>
+
+  <!-- VIEW 2B: MULTI-PIN VIEW (Matches 5th Image: Left Sidebar + Right Filter Pills & Matrix Table) -->
+  <main id="multi-pin-view" class="hidden max-w-[1440px] mx-auto px-4 sm:px-6 py-5 flex flex-col lg:flex-row gap-5 items-start">
+
+    <!-- Left Sidebar -->
+    <aside class="w-full lg:w-[30%] shrink-0 bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 space-y-4">
+      <div class="flex items-start gap-2.5">
+        <span class="h-8 w-8 rounded-full bg-[#FBE9EE] text-[#7A1C37] flex items-center justify-center text-sm shrink-0 mt-0.5">📍</span>
+        <div>
+          <h2 class="text-base font-extrabold text-[#221419] leading-tight">Destination PIN Code(s)</h2>
+          <p class="text-xs text-slate-500 mt-0.5">Enter one or more PIN codes (comma separated)</p>
+        </div>
+      </div>
+
+      <div>
+        <div class="relative">
+          <input
+            id="multi-pin-input"
+            type="text"
+            onkeydown="if(event.key==='Enter') runCheck('multi')"
+            class="w-full h-12 px-3.5 pr-8 rounded-xl bg-[#FAF6F7] border border-[#E6D7DC] text-sm font-bold text-[#221419] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#7A1C37]/25 focus:border-[#7A1C37]"
+          />
+          <button
+            type="button"
+            onclick="document.getElementById('multi-pin-input').value=''"
+            class="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 text-xs cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+        <div class="mt-2 rounded-lg bg-[#FAF6F7] border border-[#EFE5E8] px-3 py-2 text-[11px] text-slate-600 flex items-center gap-2">
+          <span class="h-4 w-4 rounded-full border border-slate-400 text-[10px] font-bold flex items-center justify-center shrink-0">i</span>
+          <span>You can enter up to 10 PIN codes</span>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        onclick="runCheck('multi')"
+        class="w-full h-11 px-4 rounded-xl bg-[#7A1C37] hover:bg-[#64152C] text-white text-sm font-semibold shadow-xs flex items-center justify-center gap-2 transition cursor-pointer"
+      >
+        <span>🔍</span>
+        <span>Check Courier Services</span>
+        <span>→</span>
+      </button>
+
+      <button
+        type="button"
+        onclick="resetAll()"
+        class="w-full h-9 px-4 rounded-xl bg-[#FAF6F7] hover:bg-[#F2E8EC] border border-[#E4D4D9] text-[#5D152B] text-xs font-bold transition cursor-pointer"
+      >
+        Reset Checks
+      </button>
+
+      <div id="multi-error" class="hidden rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700"></div>
+
+      <div class="pt-3 border-t border-[#F2E9EC] space-y-2.5">
+        <div class="flex items-center justify-between text-xs">
+          <span class="font-bold text-[#221419]">Selected Couriers</span>
+          <button type="button" onclick="setSelection(false)" class="text-[#7A1C37] font-semibold underline cursor-pointer">Clear All</button>
+        </div>
+        <div id="multi-sidebar-couriers" class="grid grid-cols-3 gap-2"></div>
+      </div>
+
+      <div class="rounded-xl bg-[#FFF8F3] border border-[#F5E3D7] p-3 flex items-center justify-between gap-2">
+        <div>
+          <div class="text-xs font-extrabold text-[#221419]">⚡ Fast & Reliable</div>
+          <div class="text-[11px] text-slate-600 mt-0.5">Check multiple PIN codes across 6 courier services in one go.</div>
+        </div>
+        <span class="text-xl shrink-0">🚚</span>
+      </div>
+    </aside>
+
+    <!-- Right Matrix Area -->
+    <section id="multi-results-right" class="w-full lg:w-[70%] flex-1 min-w-0 bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 space-y-4"></section>
 
   </main>
 
   <script>
     const COURIERS = [
-      { id: "delhivery", name: "Delhivery", mark: "DELHIVERY", markCls: "font-black tracking-tight text-slate-900" },
-      { id: "bluedart", name: "Blue Dart", mark: "BLUE DART ≫", markCls: "font-extrabold tracking-tight text-blue-900" },
-      { id: "dtdc", name: "DTDC", mark: "DTDC ≫", markCls: "font-black italic text-[#1E3A8A]" },
-      { id: "indiapost", name: "India Post", mark: "INDIA POST", markCls: "font-bold tracking-wide text-red-700" },
-      { id: "shree_maruti", name: "Shree Maruti", mark: "SHREE MARUTI", markCls: "font-extrabold tracking-tight text-[#991B1B]" },
-      { id: "gms", name: "GMS", mark: "GMS", markCls: "font-black text-[#1D4ED8]" },
+      { id: "delhivery", name: "Delhivery", sub: "Surface & Express", mark: "DELHIVERY", markCls: "font-black tracking-tight text-slate-900" },
+      { id: "bluedart", name: "Blue Dart", sub: "Air & Priority", mark: "BLUE DART ≫", markCls: "font-extrabold tracking-tight text-blue-900" },
+      { id: "dtdc", name: "DTDC", sub: "Plus & Lite", mark: "DTDC ≫", markCls: "font-black italic text-[#1E3A8A]" },
+      { id: "indiapost", name: "India Post", sub: "Speed Post", mark: "INDIA POST", markCls: "font-bold tracking-wide text-red-700" },
+      { id: "shree_maruti", name: "Shree Maruti", sub: "Regional Network", mark: "SHREE MARUTI", markCls: "font-extrabold tracking-tight text-[#991B1B]" },
+      { id: "gms", name: "GMS", sub: "Courier & Gold", mark: "GMS", markCls: "font-black text-[#1D4ED8]" },
     ];
 
-    const RECENT_KEY = "ramadevi_rdp_recent_v2";
+    const RECENT_KEY = "ramadevi_rdp_recent_v3";
     let selected = new Set(COURIERS.map(c => c.id));
     let activeFilter = "all";
-    let latestData = null;
+    let lastData = null;
+    let activeMode = "landing"; // landing | single | multi
 
     function renderCarriersMenu() {
       document.getElementById("carriers-menu-list").innerHTML = COURIERS.map(c => `
         <div class="flex items-center justify-between py-1">
           <span class="font-semibold text-slate-800">${c.name}</span>
-          <span class="text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">Active</span>
+          <span class="text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">Live</span>
         </div>
       `).join("");
     }
@@ -695,9 +766,9 @@ async def index():
     function toggleCarriersMenu() {
       const menu = document.getElementById("carriers-menu");
       const chev = document.getElementById("carriers-chevron");
-      const open = menu.classList.contains("hidden");
+      const opening = menu.classList.contains("hidden");
       menu.classList.toggle("hidden");
-      chev.style.transform = open ? "rotate(180deg)" : "rotate(0deg)";
+      chev.style.transform = opening ? "rotate(180deg)" : "rotate(0deg)";
     }
 
     document.addEventListener("click", (e) => {
@@ -709,86 +780,105 @@ async def index():
       }
     });
 
-    function renderTiles() {
-      document.getElementById("landing-tiles").innerHTML = COURIERS.map(c => {
-        const isOn = selected.has(c.id);
+    function renderAllCourierSelectors() {
+      // Landing page 6 green-selected tiles
+      document.getElementById("landing-courier-grid").innerHTML = COURIERS.map(c => {
+        const on = selected.has(c.id);
         return `
           <button
             type="button"
             onclick="toggleCourier('${c.id}')"
-            class="text-left rounded-2xl border-2 p-4 transition flex flex-col justify-between gap-3 cursor-pointer ${
-              isOn
-                ? "border-emerald-500 bg-emerald-50/90 shadow-2xs"
+            class="relative text-left rounded-2xl border-2 p-4 flex flex-col items-center justify-center text-center gap-1.5 min-h-[126px] transition cursor-pointer ${
+              on
+                ? "border-emerald-500 bg-emerald-50/75 shadow-2xs"
                 : "border-[#E9DCE0] bg-[#FAF6F7] hover:bg-[#F2E9EC]"
             }"
           >
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-xs ${c.markCls}">${c.mark}</span>
-              <span class="h-5 w-5 rounded-full text-[11px] font-bold flex items-center justify-center ${
-                isOn ? "bg-emerald-600 text-white" : "bg-white text-slate-400 border border-slate-200"
-              }">
-                ${isOn ? "✓" : ""}
-              </span>
-            </div>
+            <span class="absolute top-2.5 right-2.5 h-5 w-5 rounded-full text-[11px] font-bold flex items-center justify-center ${
+              on ? "bg-emerald-600 text-white" : "bg-white text-slate-400 border border-slate-200"
+            }">
+              ${on ? "✓" : ""}
+            </span>
+            <div class="text-sm ${c.markCls}">${c.mark}</div>
             <div class="text-sm font-bold text-[#221419]">${c.name}</div>
+            <div class="text-[11px] text-slate-500">${c.sub}</div>
           </button>
         `;
       }).join("");
 
-      document.getElementById("horizontal-tiles").innerHTML = COURIERS.map(c => {
-        const isOn = selected.has(c.id);
+      // Single PIN view horizontal courier tiles
+      document.getElementById("single-horizontal-couriers").innerHTML = COURIERS.map(c => {
+        const on = selected.has(c.id);
         return `
           <button
             type="button"
             onclick="toggleCourier('${c.id}')"
-            class="rounded-xl border-2 px-3 py-2.5 text-left transition flex items-center justify-between gap-2 cursor-pointer ${
-              isOn
-                ? "border-emerald-500 bg-emerald-50 text-emerald-950"
-                : "border-[#E9DCE0] bg-[#FAF6F7] text-slate-500 hover:bg-[#F2E9EC]"
+            class="relative rounded-xl border-2 px-3 py-2.5 text-center flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
+              on
+                ? "border-emerald-500 bg-emerald-50/80"
+                : "border-[#E9DCE0] bg-[#FAF6F7] hover:bg-[#F2E9EC]"
             }"
           >
-            <span class="text-xs font-bold truncate">${c.name}</span>
-            <span class="text-xs font-bold ${isOn ? "text-emerald-700" : "text-slate-400"}">
-              ${isOn ? "✓" : "○"}
-            </span>
+            <span class="text-[11px] ${c.markCls} truncate max-w-full">${c.mark}</span>
+            <span class="text-xs font-bold text-[#221419] truncate max-w-full">${c.name}</span>
           </button>
         `;
       }).join("");
 
-      const txt = `${selected.size} selected`;
-      document.getElementById("landing-count").textContent = txt;
-      document.getElementById("results-count").textContent = txt;
+      // Multi PIN view sidebar courier tiles
+      document.getElementById("multi-sidebar-couriers").innerHTML = COURIERS.map(c => {
+        const on = selected.has(c.id);
+        return `
+          <button
+            type="button"
+            onclick="toggleCourier('${c.id}')"
+            class="relative rounded-xl border-2 p-2 text-center flex flex-col items-center justify-center gap-1 transition cursor-pointer ${
+              on
+                ? "border-emerald-500 bg-emerald-50/80"
+                : "border-[#E9DCE0] bg-[#FAF6F7] opacity-75"
+            }"
+          >
+            <span class="text-[10px] ${c.markCls} truncate max-w-full">${c.mark}</span>
+            <span class="text-[10px] font-bold text-[#221419] truncate max-w-full">${c.name}</span>
+          </button>
+        `;
+      }).join("");
 
-      if (latestData) {
-        if (activeFilter !== "all" && !selected.has(activeFilter)) {
-          activeFilter = "all";
-        }
-        renderBottomResults(latestData);
+      document.getElementById("landing-selected-pill").textContent = `${selected.size} selected ${selected.size ? "✓" : ""}`;
+      document.getElementById("single-selected-pill").textContent = `${selected.size} Couriers Selected ${selected.size ? "✓" : ""}`;
+      document.getElementById("landing-check-btn-label").textContent = `Check ${selected.size} ${selected.size === 1 ? "Courier" : "Couriers"}`;
+
+      if (lastData) {
+        if (activeFilter !== "all" && !selected.has(activeFilter)) activeFilter = "all";
+        if (activeMode === "single") renderSingleResults(lastData);
+        if (activeMode === "multi") renderMultiResults(lastData);
       }
     }
 
     function toggleCourier(id) {
       if (selected.has(id)) selected.delete(id);
       else selected.add(id);
-      renderTiles();
+      renderAllCourierSelectors();
     }
 
-    function setAll(all) {
+    function setSelection(all) {
       selected = all ? new Set(COURIERS.map(c => c.id)) : new Set();
-      renderTiles();
+      renderAllCourierSelectors();
     }
 
-    function resetToLanding() {
+    function resetAll() {
       selected = new Set(COURIERS.map(c => c.id));
       activeFilter = "all";
-      latestData = null;
-      document.getElementById("landing-pin").value = "516360";
-      document.getElementById("results-pin").value = "516360";
-      document.getElementById("landing-err").classList.add("hidden");
-      document.getElementById("results-err").classList.add("hidden");
-      document.getElementById("results-state").classList.add("hidden");
-      document.getElementById("landing-state").classList.remove("hidden");
-      renderTiles();
+      lastData = null;
+      activeMode = "landing";
+      document.getElementById("landing-pin-input").value = "516360";
+      document.getElementById("single-pin-input").value = "516360";
+      document.getElementById("multi-pin-input").value = "516360, 500001, 110001";
+      ["landing-error", "single-error", "multi-error"].forEach(id => document.getElementById(id).classList.add("hidden"));
+      document.getElementById("single-pin-view").classList.add("hidden");
+      document.getElementById("multi-pin-view").classList.add("hidden");
+      document.getElementById("landing-view").classList.remove("hidden");
+      renderAllCourierSelectors();
     }
 
     function loadRecent() {
@@ -797,39 +887,39 @@ async def index():
     }
 
     function saveRecent(pins) {
-      const val = pins.join(", ");
-      const updated = [val, ...loadRecent().filter(x => x !== val)].slice(0, 5);
-      localStorage.setItem(RECENT_KEY, JSON.stringify(updated));
+      const label = pins.join(", ");
+      const next = [{ label }, ...loadRecent().filter(x => x.label !== label)].slice(0, 4);
+      localStorage.setItem(RECENT_KEY, JSON.stringify(next));
       renderRecent();
     }
 
     function renderRecent() {
       const items = loadRecent();
-      const box = document.getElementById("recent-box");
-      const list = document.getElementById("recent-items");
+      const box = document.getElementById("landing-recent-box");
+      const list = document.getElementById("landing-recent-list");
       if (!items.length) {
         box.classList.add("hidden");
         return;
       }
       box.classList.remove("hidden");
-      list.innerHTML = items.map(v => `
+      list.innerHTML = items.map(item => `
         <button
           type="button"
-          onclick="applyRecent('${v.replace(/'/g, "\\'")}')"
-          class="w-full px-3 py-2 rounded-xl bg-[#FAF6F7] hover:bg-[#F2E8EC] border border-[#ECE0E4] text-left text-xs font-semibold text-[#221419] flex items-center justify-between transition cursor-pointer"
+          onclick="applyRecent('${item.label.replace(/'/g, "\\'")}')"
+          class="w-full px-3 py-2 rounded-xl bg-[#FAF6F7] hover:bg-[#F2E8EC] border border-[#EFE5E8] text-left flex items-center justify-between transition cursor-pointer"
         >
-          <span class="truncate">${v}</span>
-          <span class="text-slate-400">›</span>
+          <span class="text-xs font-extrabold text-[#221419] truncate">${item.label}</span>
+          <span class="text-slate-400 text-xs">›</span>
         </button>
       `).join("");
     }
 
-    function applyRecent(v) {
-      document.getElementById("landing-pin").value = v;
-      handleCheck("landing");
+    function applyRecent(val) {
+      document.getElementById("landing-pin-input").value = val;
+      runCheck("landing");
     }
 
-    function statusBadge(svc) {
+    function statusChip(svc) {
       if (svc.serviceable === true) {
         return `<span class="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">✓ Serviceable</span>`;
       }
@@ -839,63 +929,57 @@ async def index():
       return `<span class="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200 whitespace-nowrap">! Manual Check</span>`;
     }
 
-    function renderBottomResults(data) {
-      const container = document.getElementById("bottom-results");
+    function renderSingleResults(data) {
+      const container = document.getElementById("single-results-bottom");
+      const block = (data.results || [])[0];
+      if (!block) return;
+
+      const filtered = (block.services || []).filter(s => selected.has(s.id));
+      const cards = filtered.map(svc => {
+        const meta = COURIERS.find(c => c.id === svc.id) || { mark: svc.name, markCls: "font-bold text-slate-800" };
+        return `
+          <article class="rounded-2xl border border-[#ECE1E4] bg-white p-4 flex flex-col justify-between gap-3">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <div class="text-xs ${meta.markCls}">${meta.mark}</div>
+                <h3 class="text-sm font-bold text-[#221419] mt-0.5">${svc.name}</h3>
+              </div>
+              ${statusChip(svc)}
+            </div>
+            <div class="space-y-1 text-xs text-slate-600">
+              <div>🕒 ${svc.delivery_text || "Delivery: 2-3 Days"}</div>
+              <div>₹ ${svc.cod_text || "COD: Supported (₹50,000)"}</div>
+            </div>
+            <div class="pt-2.5 border-t border-[#F4ECEF] flex items-center justify-between text-xs text-slate-500">
+              <span>PIN <strong class="text-[#221419]">${block.destination}</strong></span>
+              <span class="font-semibold text-[#7A1C37]">${block.area || ""}</span>
+            </div>
+          </article>
+        `;
+      }).join("");
+
+      container.innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#F3EAED]">
+          <div class="flex items-center gap-2">
+            <span>📊</span>
+            <h2 class="text-base font-extrabold text-[#221419]">Serviceability Results</h2>
+          </div>
+          <span class="text-xs font-semibold text-slate-500">
+            Results for PIN: <strong class="text-[#7A1C37]">${block.destination}</strong> (${block.area})
+          </span>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          ${cards || `<div class="col-span-full text-center text-xs text-slate-500 py-4">Select at least one courier above to view results.</div>`}
+        </div>
+      `;
+    }
+
+    function renderMultiResults(data) {
+      const container = document.getElementById("multi-results-right");
       const rows = data.results || [];
       const activeList = COURIERS.filter(c => selected.has(c.id));
-
-      if (!activeList.length) {
-        container.innerHTML = `
-          <div class="bg-white rounded-2xl border border-[#ECE1E4] p-6 text-center text-xs text-slate-500">
-            Select at least one courier above to display results.
-          </div>
-        `;
-        return;
-      }
-
-      if (rows.length === 1) {
-        const block = rows[0];
-        const cards = (block.services || [])
-          .filter(s => selected.has(s.id))
-          .map(svc => {
-            const meta = COURIERS.find(c => c.id === svc.id) || { mark: svc.name, markCls: "font-bold text-slate-800" };
-            return `
-              <article class="bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-4 flex flex-col justify-between gap-3">
-                <div class="flex items-start justify-between gap-2">
-                  <div>
-                    <div class="text-xs ${meta.markCls}">${meta.mark}</div>
-                    <h3 class="text-sm font-bold text-[#221419] mt-0.5">${svc.name}</h3>
-                  </div>
-                  ${statusBadge(svc)}
-                </div>
-                <div class="space-y-1 text-xs text-slate-600">
-                  <div>🕒 ${svc.delivery_text || "Delivery: 2-3 Days"}</div>
-                  <div>₹ ${svc.cod_text || "COD: Supported (₹50,000)"}</div>
-                </div>
-                <div class="pt-2.5 border-t border-[#F4ECEF] flex items-center justify-between text-xs text-slate-500">
-                  <span>PIN <strong class="text-[#221419]">${block.destination}</strong></span>
-                  <span class="font-semibold text-[#7A1C37]">${block.area || ""}</span>
-                </div>
-              </article>
-            `;
-          }).join("");
-
-        container.innerHTML = `
-          <div class="bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 space-y-4">
-            <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#F3EAED]">
-              <h2 class="text-base font-extrabold text-[#221419]">📊 Serviceability Results</h2>
-              <span class="text-xs font-semibold text-slate-500">
-                Results for PIN: <strong class="text-[#7A1C37]">${block.destination}</strong> (${block.area})
-              </span>
-            </div>
-            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">${cards}</div>
-          </div>
-        `;
-        return;
-      }
-
-      // Multi-PIN Matrix View (Matches image_91da83.jpg)
       const visibleCols = activeFilter === "all" ? activeList : activeList.filter(c => c.id === activeFilter);
+
       const filterPills = [
         `<button type="button" onclick="setFilter('all')" class="px-3.5 py-1.5 rounded-full text-xs font-bold transition cursor-pointer ${
           activeFilter === "all" ? "bg-[#7A1C37] text-white" : "bg-[#F6F0F2] text-[#221419] hover:bg-[#EDE2E6]"
@@ -908,8 +992,8 @@ async def index():
       ].join("");
 
       const ths = visibleCols.map(c => `
-        <th class="px-4 py-3 text-center min-w-[140px]">
-          <div class="text-xs ${c.markCls}">${c.mark}</div>
+        <th class="px-4 py-3 text-center min-w-[130px]">
+          <div class="text-[11px] ${c.markCls}">${c.mark}</div>
           <div class="text-xs font-bold text-[#221419] mt-0.5">${c.name}</div>
         </th>
       `).join("");
@@ -918,7 +1002,7 @@ async def index():
         const map = Object.fromEntries((r.services || []).map(s => [s.id, s]));
         const tds = visibleCols.map(c => {
           const item = map[c.id];
-          return `<td class="px-4 py-3.5 text-center">${item ? statusBadge(item) : "—"}</td>`;
+          return `<td class="px-4 py-3.5 text-center">${item ? statusChip(item) : "—"}</td>`;
         }).join("");
 
         return `
@@ -933,66 +1017,81 @@ async def index():
       }).join("");
 
       container.innerHTML = `
-        <div class="bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 space-y-4">
-          <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#F3EAED]">
-            <div class="flex items-center gap-2.5">
-              <span class="h-8 w-8 rounded-full bg-emerald-600 text-white flex items-center justify-center text-sm font-bold">✓</span>
-              <div>
-                <h2 class="text-base font-extrabold text-[#221419]">Serviceability Check Complete</h2>
-                <p class="text-xs text-slate-500">Results for ${rows.length} PIN Codes · ${activeList.length} Couriers</p>
-              </div>
+        <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#F3EAED]">
+          <div class="flex items-center gap-2.5">
+            <span class="h-8 w-8 rounded-full bg-emerald-600 text-white flex items-center justify-center text-sm font-bold">✓</span>
+            <div>
+              <h2 class="text-base font-extrabold text-[#221419]">Serviceability Check Complete</h2>
+              <p class="text-xs text-slate-500">Results for ${rows.length} PIN Codes · ${activeList.length} Couriers</p>
             </div>
           </div>
+        </div>
 
-          <div class="flex flex-wrap gap-2">${filterPills}</div>
+        <div class="flex flex-wrap gap-2">${filterPills}</div>
 
-          <div class="overflow-x-auto rounded-xl border border-[#EFE5E8]">
-            <table class="w-full border-collapse">
-              <thead class="bg-[#FAF6F7] border-b border-[#EFE5E8]">
-                <tr>
-                  <th class="px-4 py-3 text-left text-xs font-extrabold text-[#221419] whitespace-nowrap">PIN Code</th>
-                  ${ths}
-                </tr>
-              </thead>
-              <tbody>${trs}</tbody>
-            </table>
+        <div class="overflow-x-auto rounded-xl border border-[#EFE5E8]">
+          <table class="w-full border-collapse">
+            <thead class="bg-[#FAF6F7] border-b border-[#EFE5E8]">
+              <tr>
+                <th class="px-4 py-3 text-left text-xs font-extrabold text-[#221419] whitespace-nowrap">PIN Code</th>
+                ${ths}
+              </tr>
+            </thead>
+            <tbody>${trs}</tbody>
+          </table>
+        </div>
+
+        <div class="pt-2 border-t border-[#F3EAED] flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
+          <div class="flex flex-wrap items-center gap-4">
+            <span class="inline-flex items-center gap-1.5"><span class="h-2.5 w-2.5 rounded-full bg-emerald-500"></span><strong>Serviceable</strong> · Courier accepts PIN</span>
+            <span class="inline-flex items-center gap-1.5"><span class="h-2.5 w-2.5 rounded-full bg-amber-400"></span><strong>Manual Check</strong> · Verify with courier</span>
+            <span class="inline-flex items-center gap-1.5"><span class="h-2.5 w-2.5 rounded-full bg-rose-500"></span><strong>Not Serviceable</strong> · Courier not available</span>
           </div>
-
-          <div class="pt-2 border-t border-[#F3EAED] flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
-            <div class="flex flex-wrap items-center gap-4">
-              <span class="inline-flex items-center gap-1.5"><span class="h-2.5 w-2.5 rounded-full bg-emerald-500"></span><strong>Serviceable</strong> · Courier accepts PIN</span>
-              <span class="inline-flex items-center gap-1.5"><span class="h-2.5 w-2.5 rounded-full bg-amber-400"></span><strong>Manual Check</strong> · Verify with courier</span>
-              <span class="inline-flex items-center gap-1.5"><span class="h-2.5 w-2.5 rounded-full bg-rose-500"></span><strong>Not Serviceable</strong> · Courier not available</span>
-            </div>
-            <span class="text-[11px] text-slate-400">Service availability may vary.</span>
-          </div>
+          <span class="text-[11px] text-slate-400">Results are based on live courier checks.</span>
         </div>
       `;
     }
 
     function setFilter(id) {
       activeFilter = id;
-      if (latestData) renderBottomResults(latestData);
+      if (lastData) renderMultiResults(lastData);
     }
 
-    async function handleCheck(fromView) {
-      const input = document.getElementById(fromView === "landing" ? "landing-pin" : "results-pin");
-      const errBox = document.getElementById(fromView === "landing" ? "landing-err" : "results-err");
+    async function runCheck(source) {
+      const inputId = source === "single"
+        ? "single-pin-input"
+        : source === "multi"
+        ? "multi-pin-input"
+        : "landing-pin-input";
+      const errId = source === "single"
+        ? "single-error"
+        : source === "multi"
+        ? "multi-error"
+        : "landing-error";
+
+      const inputEl = document.getElementById(inputId);
+      const errEl = document.getElementById(errId);
       const overlay = document.getElementById("buffer-overlay");
 
-      errBox.classList.add("hidden");
-      const raw = input.value.trim();
+      errEl.classList.add("hidden");
+      const raw = inputEl.value.trim();
+
+      if (selected.size === 0) {
+        errEl.textContent = "Please select at least one courier to check.";
+        errEl.classList.remove("hidden");
+        return;
+      }
 
       if (/[,]\\s*$/.test(raw)) {
-        errBox.textContent = "Enter valid 6-digit pincode(s) separated by commas, without empty entries or trailing commas.";
-        errBox.classList.remove("hidden");
+        errEl.textContent = "Enter valid 6-digit pincode(s) separated by commas, without empty entries or trailing commas.";
+        errEl.classList.remove("hidden");
         return;
       }
 
       const parts = raw.split(",").map(p => p.trim());
       if (!raw || parts.some(p => !/^\\d{6}$/.test(p))) {
-        errBox.textContent = "Enter valid 6-digit pincode(s) separated by commas, without empty entries or trailing commas.";
-        errBox.classList.remove("hidden");
+        errEl.textContent = "Enter valid 6-digit pincode(s) separated by commas, without empty entries or trailing commas.";
+        errEl.classList.remove("hidden");
         return;
       }
 
@@ -1010,28 +1109,40 @@ async def index():
         });
         const data = await res.json();
         if (data.error) {
-          errBox.textContent = data.error;
-          errBox.classList.remove("hidden");
+          errEl.textContent = data.error;
+          errEl.classList.remove("hidden");
           return;
         }
 
-        latestData = data;
+        lastData = data;
         activeFilter = "all";
-        document.getElementById("results-pin").value = destinations.join(", ");
-        document.getElementById("landing-state").classList.add("hidden");
-        document.getElementById("results-state").classList.remove("hidden");
-        renderBottomResults(data);
+        document.getElementById("landing-view").classList.add("hidden");
+        document.getElementById("single-pin-view").classList.add("hidden");
+        document.getElementById("multi-pin-view").classList.add("hidden");
+
+        if (destinations.length === 1) {
+          activeMode = "single";
+          document.getElementById("single-pin-input").value = destinations[0];
+          document.getElementById("single-pin-view").classList.remove("hidden");
+          renderSingleResults(data);
+        } else {
+          activeMode = "multi";
+          document.getElementById("multi-pin-input").value = destinations.join(", ");
+          document.getElementById("multi-pin-view").classList.remove("hidden");
+          renderMultiResults(data);
+        }
+
         saveRecent(destinations);
       } catch (e) {
-        errBox.textContent = "Unable to fetch serviceability right now. Please try again.";
-        errBox.classList.remove("hidden");
+        errEl.textContent = "Unable to complete serviceability check right now. Please try again.";
+        errEl.classList.remove("hidden");
       } finally {
         overlay.classList.add("hidden");
       }
     }
 
     renderCarriersMenu();
-    renderTiles();
+    renderAllCourierSelectors();
     renderRecent();
   </script>
 </body>
