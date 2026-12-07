@@ -12,7 +12,7 @@ app = FastAPI(title="Ramadevi Food Products · Pincode Service Checker")
 
 CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
 CACHE_TTL = 86400  # 24 hours
-CACHE_VERSION = "v2"
+CACHE_VERSION = "v3"
 MAX_CONCURRENT_CHECKS = 8
 
 
@@ -26,17 +26,34 @@ def _clean_html(raw: str) -> str:
         .replace("&#8377;", "₹")
         .replace("&rarr;", "→")
         .replace("&#8594;", "→")
+        .replace("&times;", "×")
     )
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _is_generic_overview(text: str) -> bool:
+    """True when text is general editorial copy listing multiple carriers rather than a pin result."""
+    low = text.lower()
+    has_multi_list = (
+        "across delhivery" in low
+        or "xpressbees, and shadowfax" in low
+        or ("turnaround time (tat)" in low and "out of delivery area (oda) surcharges" in low)
+        or "check serviceability →" in low
+    )
+    return has_multi_list
+
+
 def _parse_carrier_details(clean_text: str, carrier_label: str, aliases: list[str]) -> dict[str, Any]:
-    """Extracts serviceability, service mode, COD availability, and ETA from cleaned text."""
-    snippet = ""
+    """Extracts serviceability, service mode, COD availability, and ETA from carrier-specific text."""
+    best_snippet = ""
+
     for alias in aliases:
         for m in re.finditer(re.escape(alias), clean_text, re.IGNORECASE):
-            start = max(0, m.start() - 80)
-            candidate = clean_text[start : min(len(clean_text), m.end() + 320)]
+            start = max(0, m.start() - 30)
+            candidate = clean_text[start : min(len(clean_text), m.end() + 260)]
+            if _is_generic_overview(candidate):
+                continue
+
             low_c = candidate.lower()
             if any(
                 k in low_c
@@ -46,72 +63,95 @@ def _parse_carrier_details(clean_text: str, carrier_label: str, aliases: list[st
                     "cash on delivery",
                     "sla",
                     "prepaid",
-                    "delivery",
-                    "tat",
-                    "oda",
-                    "available",
-                    "days",
+                    "estimated delivery",
+                    "delivery sla",
+                    "speed post",
+                    "standard surface",
+                    "air priority",
+                    "plus / lite",
                 )
             ):
-                snippet = candidate
+                best_snippet = candidate
                 break
-        if snippet:
+        if best_snippet:
             break
 
-    if not snippet:
+    if not best_snippet:
         for alias in aliases:
-            m = re.search(re.escape(alias), clean_text, re.IGNORECASE)
-            if m:
-                start = max(0, m.start() - 80)
-                snippet = clean_text[start : min(len(clean_text), m.end() + 320)]
+            for m in re.finditer(re.escape(alias), clean_text, re.IGNORECASE):
+                start = max(0, m.start() - 30)
+                candidate = clean_text[start : min(len(clean_text), m.end() + 220)]
+                if not _is_generic_overview(candidate):
+                    best_snippet = candidate
+                    break
+            if best_snippet:
                 break
 
-    low = (snippet or clean_text).lower()
+    low = best_snippet.lower()
     serviceable: bool | None = None
 
-    if any(
-        w in low
-        for w in (
-            "not serviceable",
-            "unserviceable",
-            "non-serviceable",
-            "not available",
-            "no service",
-            "currently not serviceable",
-            "unavailable",
-        )
-    ):
-        serviceable = False
-    elif any(
-        w in low
-        for w in (
-            "serviceable",
-            "available",
-            "supported",
-            "cash on delivery",
-            "cod",
-            "prepaid",
-            "estimated delivery",
-            "delivery sla",
-            "100% pincode reach",
-            "100% service",
-        )
-    ):
-        serviceable = True
+    # Explicit negative checks only on carrier-specific text (never treat general ODA info as unserviceable)
+    neg_patterns = [
+        r"\bnot serviceable\b",
+        r"\bunserviceable\b",
+        r"\bnon-serviceable\b",
+        r"\bcurrently not serviceable\b",
+        r"\bnot available for this pincode\b",
+        r"\bno service available\b",
+    ]
+    pos_patterns = [
+        r"\bserviceable\b",
+        r"\bsupported\b",
+        r"\bcash on delivery\s*\(cod\)\b",
+        r"\bprepaid only\b",
+        r"\bestimated delivery\b",
+        r"\bdelivery sla\b",
+        r"\bstandard surface\b",
+        r"\bair priority\b",
+        r"\bnational speed post\b",
+        r"\bplus\s*/\s*lite\b",
+        r"✅",
+    ]
+
+    if best_snippet:
+        if any(re.search(p, low) for p in neg_patterns):
+            serviceable = False
+        elif any(re.search(p, low) for p in pos_patterns):
+            serviceable = True
 
     mode_match = re.search(
-        r"(?:Delhivery|Blue Dart|DTDC|India Post(?:\s*\(Speed Post\))?|India Post|Speed Post)\s+([A-Za-z0-9\s/\-\(\)&]+?)(?=\s*(?:Serviceable|Not Serviceable|Unserviceable|✅|❌|Cash On Delivery|COD|Estimated|Delivery SLA|SLA|ODA|$))",
-        snippet,
+        r"(?:Delhivery|Blue Dart|DTDC|India Post(?:\s*\(Speed Post\))?|India Post|Speed Post)\s+([A-Za-z0-9\s/\-\(\)&]+?)(?=\s*(?:Serviceable|Not Serviceable|Unserviceable|✅|❌|Cash On Delivery|COD|Estimated|Delivery SLA|SLA|$))",
+        best_snippet,
         re.IGNORECASE,
     )
     service_mode = mode_match.group(1).strip(" :-→•|") if mode_match else ""
-    if service_mode.lower() in {"pin", "pincode", "serviceability", "rate calculator", "pri™ score", "i™ score"}:
-        service_mode = ""
+    bad_modes = {
+        "pin",
+        "pincode",
+        "serviceability",
+        "rate calculator",
+        "pri™ score",
+        "i™ score",
+        "and sorting hub hubs",
+        "and sorting hub",
+    }
+    if not service_mode or service_mode.lower() in bad_modes or len(service_mode) > 45:
+        # Infer common service modes if present in snippet
+        if "standard surface" in low:
+            service_mode = "Standard Surface"
+        elif "air priority" in low:
+            service_mode = "Air Priority"
+        elif "national speed post" in low:
+            service_mode = "National Speed Post"
+        elif "plus / lite" in low or "plus/lite" in low:
+            service_mode = "Plus / Lite"
+        else:
+            service_mode = ""
 
     cod_info = ""
     cod_match = re.search(
-        r"(?:Cash On Delivery\s*\(COD\)|COD)\s*:\s*([A-Za-z0-9₹,\s\(\)\-]+?)(?=\s*(?:Estimated|Delivery|SLA|Transit|ODA|✅|❌|$))",
-        snippet,
+        r"(?:Cash On Delivery\s*\(COD\)|COD)\s*:\s*([A-Za-z0-9₹,\s\(\)\-]+?)(?=\s*(?:Estimated|Delivery|SLA|Transit|✅|❌|$))",
+        best_snippet,
         re.IGNORECASE,
     )
     if cod_match:
@@ -123,8 +163,8 @@ def _parse_carrier_details(clean_text: str, carrier_label: str, aliases: list[st
 
     sla_info = ""
     sla_match = re.search(
-        r"(?:Estimated Delivery(?:\s*SLA)?|Delivery SLA|SLA|TAT)\s*:\s*([0-9\-–to\s]+(?:days?|hrs?|hours?)?)",
-        snippet,
+        r"(?:Estimated Delivery(?:\s*SLA)?|Delivery SLA|SLA)\s*:\s*([0-9\-–to\s]+(?:days?|hrs?|hours?)?)",
+        best_snippet,
         re.IGNORECASE,
     )
     if sla_match:
@@ -148,8 +188,7 @@ def _parse_carrier_details(clean_text: str, carrier_label: str, aliases: list[st
     elif serviceable is False:
         readable_summary = f"Not serviceable via {carrier_label}"
     else:
-        clean_snip = re.sub(r"\s+", " ", snippet).strip()
-        readable_summary = clean_snip[:140] if clean_snip else f"No live status returned for {carrier_label}"
+        readable_summary = f"Verify on {carrier_label} portal"
 
     return {
         "serviceable": serviceable,
@@ -614,7 +653,6 @@ async def index():
 </head>
 <body class="bg-[#FAF7F5] text-[#23171B] min-h-screen antialiased">
 
-  <!-- Compact Maroon Brand Header (No overflow-hidden so dropdown is never clipped) -->
   <header class="relative z-40 bg-gradient-to-r from-[#61182E] via-[#4D1224] to-[#360B18] text-white py-3 px-4 sm:px-6 shadow-sm">
     <div class="max-w-[1400px] mx-auto flex items-center justify-between gap-3">
       <div class="flex items-center gap-2.5 min-w-0">
@@ -638,7 +676,6 @@ async def index():
         </div>
       </div>
 
-      <!-- Expandable Carriers Status Dropdown -->
       <div class="relative z-50 shrink-0">
         <button
           id="carriers-status-btn"
@@ -665,13 +702,11 @@ async def index():
     </div>
   </header>
 
-  <!-- 35% Left / 65% Right Workspace -->
   <main class="max-w-[1400px] mx-auto px-4 sm:px-6 py-5 flex flex-col lg:flex-row gap-5 items-start">
 
-    <!-- LEFT COLUMN (35% on desktop): Pincode Entry & Courier Selection -->
+    <!-- LEFT COLUMN (35% on desktop) -->
     <section class="w-full lg:w-[35%] shrink-0 min-w-0 bg-white rounded-2xl border border-[#EDE3E6] shadow-[0_8px_24px_-12px_rgba(77,18,36,0.12)] p-4 sm:p-5 space-y-4">
 
-      <!-- Optional Origin Pincode with Location Pin -->
       <div>
         <label for="origin" class="block text-[11px] font-bold uppercase tracking-wider text-[#5A162B] mb-1.5">
           Origin Pincode <span class="text-slate-400 font-normal normal-case">(Optional)</span>
@@ -690,7 +725,6 @@ async def index():
         </div>
       </div>
 
-      <!-- Destination Pincode(s) Input with Location Pin & Exact Helper Text Below -->
       <div>
         <label for="destination-input" class="block text-[11px] font-bold uppercase tracking-wider text-[#5A162B] mb-1.5">
           Destination Pincode(s)
@@ -712,7 +746,6 @@ async def index():
         </p>
       </div>
 
-      <!-- Check Button -->
       <button
         id="submit-btn"
         type="button"
@@ -722,7 +755,6 @@ async def index():
         <span id="btn-label">Check 6 Couriers</span>
       </button>
 
-      <!-- Couriers to Check Selector -->
       <div class="pt-3.5 border-t border-[#F2E9EC] space-y-2.5">
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">
@@ -744,17 +776,15 @@ async def index():
         <div id="service-checkboxes" class="grid grid-cols-2 gap-2"></div>
       </div>
 
-      <!-- Error Banner -->
       <div id="error-banner" class="hidden rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700"></div>
 
-      <!-- Recent Checks -->
       <div id="recent-wrap" class="hidden pt-3 border-t border-[#F2E9EC] space-y-2">
         <span class="block text-[11px] font-semibold uppercase tracking-wider text-slate-400">Recent checks</span>
         <div id="recent-list" class="flex flex-wrap gap-1.5"></div>
       </div>
     </section>
 
-    <!-- RIGHT COLUMN (65% on desktop): Route Summary + 2x2 Cards / Multi-PIN Table -->
+    <!-- RIGHT COLUMN (65% on desktop) -->
     <section class="w-full lg:w-[65%] flex-1 min-w-0 space-y-4">
       <div id="route-summary" class="hidden bg-white rounded-2xl border border-[#EDE3E6] px-4 py-3 flex flex-wrap items-center justify-between gap-2 shadow-2xs">
         <div id="summary-text" class="flex flex-wrap items-center gap-2 text-xs sm:text-sm text-slate-700 min-w-0"></div>
@@ -786,7 +816,7 @@ async def index():
       { id: "gms", name: "GMS", tag: "Courier & Gold", note: "Courier, Gold & Cargo" },
     ];
 
-    const RECENT_KEY = "ramadevi_psc_recent_v5";
+    const RECENT_KEY = "ramadevi_psc_recent_v6";
     let selectedIds = new Set(ALL_SERVICES.map(s => s.id));
 
     function renderDrawerList() {
