@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import logging
 import os
 import re
 import time
@@ -269,6 +270,38 @@ async def check_shree_maruti(destination: str, client: httpx.AsyncClient) -> dic
                     }
         except Exception:
             pass
+    # Same PIN lookup that Shree Maruti's own website uses (Contact us > Search Pincode).
+    try:
+        resp = await client.post(
+            "https://shreemaruti.com/wp-admin/admin-ajax.php",
+            params={"action": "sm_api", "ep": "network"},
+            json={"type": "pincode", "term": destination},
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "application/json, text/plain, */*",
+                "Referer": "https://shreemaruti.com/contact-us/",
+            },
+        )
+        data = resp.json() if resp.status_code == 200 else None
+        rows = data.get("data") if isinstance(data, dict) and str(data.get("success")) == "1" else None
+        rows = [
+            x for x in (rows if isinstance(rows, list) else [])
+            if isinstance(x, dict) and str(x.get("Pincode") or "").strip() == destination
+        ]
+        if rows:
+            def _blocked(row: dict[str, Any]) -> bool:
+                return bool(re.search(r"\bnon?\b|\bnot\b|unserviceable|no service", str(row.get("area_type") or ""), re.I))
+
+            ok = not all(_blocked(x) for x in rows)
+            return {
+                "status": "checked",
+                "serviceable": ok,
+                "delivery_text": "Delivery: 2-4 Days" if ok else "Delivery: Unavailable",
+                "cod_text": "COD: Supported (₹25,000)" if ok else "COD: Not Available",
+            }
+        logging.warning("Shree Maruti: no match for %s (HTTP %s): %s", destination, resp.status_code, resp.text[:200])
+    except Exception as exc:
+        logging.warning("Shree Maruti lookup failed for %s: %r", destination, exc)
     return {
         "status": "manual_check",
         "serviceable": None,
@@ -396,6 +429,10 @@ async def evaluate_destination(
 
         entry = {"id": sid, "name": svc["name"], **outcome}
         services_out.append(entry)
+
+        # Never cache an unconfirmed result, or one failed lookup would stick for 24 hours.
+        if outcome.get("serviceable") is None:
+            continue
 
         existing = CACHE[cache_key][1]["services"] if cache_key in CACHE else []
         merged = {x["id"]: x for x in existing}
@@ -561,6 +598,8 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
   .empty { grid-column:1/-1; padding:2.5rem; text-align:center; font-size:1.15rem; color:var(--slate); }
   .note { grid-column:1/-1; justify-self:center; display:flex; align-items:center; gap:.8rem; padding:.75rem 3rem; border-radius:1rem; background:#fbe6e9; color:var(--slate); font-size:1.02rem; } .note .i { font-size:1.3rem; }
 
+  .rc-card.yes { background:linear-gradient(180deg,#d8f5df,#c2ecce); border-color:#6cc98a; box-shadow:0 2px 10px rgba(25,130,65,.14); } .rc-card.yes footer { border-color:#a5dcb6; color:#4b6b57; } .rc-card.yes ul { color:#2f4a3b; } .rc-card.yes .small-btn { border-color:#8fd3a5; background:#f4fff7; color:#0f5f2b; } .yes .chip.ok { background:#17803a; color:#fff; } .matrix td.yes { background:#cdf0d6; border-color:#b4e2c1; }
+
   /* Multi PIN */
   .multi { display:grid; grid-template-columns:28.5rem minmax(0,1fr); gap:1.2rem; padding-top:1.6rem; align-items:start; }
   .col { display:grid; gap:1rem; min-width:0; } .m-pin { padding:1.2rem 1.1rem 1.1rem; } .m-pin .field { align-items:flex-start; padding-top:.35rem; } .m-pin textarea { height:4.9rem; padding:.55rem 0; }
@@ -602,7 +641,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     .rc button { gap:.6rem; padding:0 .7rem; } .rc b { font-size:1.2rem; } .rc span { font-size:.95rem; } .brand b { font-size:1.1rem; } .top-in { gap:.4rem; } .pill { margin:0; padding:0 .7rem; }
     .pill { font-size:0; gap:.5rem; } .pill::after { content:'6 Live'; font-size:.95rem; order:1; } .pill .chev { order:2; font-size:1.1rem; } .tiles { grid-template-columns:repeat(2,minmax(0,1fr)); grid-auto-rows:11rem; } .tile .logo { height:3.4rem; } .tile b { font-size:1.25rem; margin-top:.8rem; } .tile span:last-child { font-size:1.02rem; } .tile .tick { width:1.7rem; height:1.7rem; font-size:1.6rem; top:.6rem; right:.6rem; }
     .r-head { height:auto; padding:1rem; gap:.9rem; } .r-head .medal { display:none; } .r-head h2 { font-size:1.45rem; } .r-head p { font-size:1.05rem; } .sel > button { font-size:1.1rem; height:2.8rem; padding:0 1rem; gap:.5rem; }
-    .cards,.legend { grid-template-columns:minmax(0,1fr); } .done { flex-wrap:wrap; } .done .small-btn { margin-left:0; } .bar { flex-wrap:wrap; } .bar .end { margin-left:0; justify-content:flex-start; } .note { padding:.75rem 1rem; } .m-tiles .mini .logo,.mini .logo { width:72%; } .nav .menu { left:auto; right:0; }
+    .cards,.legend { grid-template-columns:minmax(0,1fr); } .done { flex-wrap:wrap; } .done .small-btn { margin-left:0; } .bar { flex-wrap:wrap; } .bar .end { margin-left:0; justify-content:flex-start; } .note { padding:.75rem 1rem; } .m-tiles .mini .logo,.mini .logo { width:72%; }
   }
   @media (prefers-reduced-motion:reduce) { .disc::after { animation-duration:4s; } .tile,.go { transition:none; } }
 </style>
@@ -646,8 +685,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     </button>
     <nav class="nav" aria-label="Main navigation">
       <div><button id="nav-pin" type="button" class="tab on" onclick="showPinChecker()"><svg class="i solid pin" style="width:1.2rem"><use href="#pin"/></svg>PIN Checker</button></div>
-      <div data-drop><button id="nav-other" type="button" class="tab" aria-expanded="false" onclick="toggleMenu(this)"><svg class="i"><use href="#grid"/></svg>Other Services<svg class="i chev"><use href="#down"/></svg></button>
-        <div class="menu" hidden><button type="button" onclick="showOtherServices('svc-report')">Report Service</button><button type="button" onclick="showOtherServices('svc-master')">Upload Master Data</button></div></div>
+      <div><button id="nav-other" type="button" class="tab" onclick="showOtherServices()"><svg class="i"><use href="#grid"/></svg>Other Services</button></div>
     </nav>
     <div class="carriers" data-drop><button type="button" class="pill" aria-expanded="false" aria-label="Configured: 6 Carriers Live" onclick="toggleMenu(this)">Configured: 6 Carriers Live<svg class="i chev"><use href="#down"/></svg></button><div class="menu" id="carriers-list" hidden></div></div>
   </div>
@@ -757,7 +795,7 @@ function show(view) {
   window.scrollTo(0, 0);
 }
 function showPinChecker() { show(lastData ? mode : "landing"); }
-function showOtherServices(id) { show("other"); if (innerWidth < 1024) $(id).scrollIntoView(); }
+function showOtherServices() { show("other"); }
 function closeMenus(except) {
   document.querySelectorAll("[data-drop]").forEach(d => { if (d === except) return; d.querySelector(".menu").hidden = true; d.querySelector("[aria-expanded]").setAttribute("aria-expanded", "false"); });
 }
@@ -831,7 +869,7 @@ function renderSingle() {
   const by = Object.fromEntries((r.services || []).map(s => [s.id, s]));
   const cards = COURIERS.filter(c => selected.has(c.id)).map(c => {
     const s = by[c.id] || { pending:true, delivery_text:"Delivery: –", cod_text:"COD: –" };
-    return `<article class="rc-card"><div>${logo(c)}<h3>${c.name}</h3></div><div><div class="st">${chip(s)}</div><ul><li>${icon("cal")}${esc(s.delivery_text)}</li><li><i>₹</i>${esc(s.cod_text)}</li></ul></div>
+    return `<article class="rc-card ${s.serviceable === true ? "yes" : ""}"><div>${logo(c)}<h3>${c.name}</h3></div><div><div class="st">${chip(s)}</div><ul><li>${icon("cal")}${esc(s.delivery_text)}</li><li><i>₹</i>${esc(s.cod_text)}</li></ul></div>
       <footer><span>PIN <b>${esc(r.destination)}</b></span>${s.pending ? "" : `<button type="button" class="small-btn" onclick="openDetails('${c.id}')">Check Details ${icon("right")}</button>`}</footer></article>`;
   }).join("");
   $("s-res").innerHTML = `<div class="band bar"><span class="medal"><svg viewBox="0 0 48 48"><use href="#bars"/></svg></span><h2>Serviceability Results</h2><div class="end"><span>Results for PIN: <b>${esc(r.destination)}</b>${r.area ? ` · ${esc(r.area)}` : ""}</span><button type="button" class="small-btn" onclick="downloadServiceReport()">${icon("dl")}Export</button></div></div>
@@ -848,7 +886,7 @@ function renderMulti() {
   const pill = (id, n) => `<button type="button" class="${activeFilter === id ? "on" : ""}" aria-pressed="${activeFilter === id}" onclick="setFilter('${id}')">${n}</button>`;
   $("m-res").innerHTML = `<div class="band done"><span class="medal">${icon("check")}</span><div><h2>Serviceability Check Complete</h2><p>Results for ${rows.length} PIN Codes • ${act.length} ${act.length === 1 ? "Courier" : "Couriers"}</p></div><button type="button" class="small-btn" onclick="downloadServiceReport()">${icon("dl")}Export Results</button></div>
     <div class="filters">${pill("all", "All")}${act.map(c => pill(c.id, c.name)).join("")}</div>
-    <div class="card tbl">${cols.length ? `<table class="matrix"><thead><tr><th>PIN Code</th>${cols.map(c => `<th>${logo(c)}${c.name}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr><td><b>${esc(r.destination)}</b><small>${esc(r.area)}</small></td>${cols.map(c => `<td>${chip(r.services.find(s => s.id === c.id))}</td>`).join("")}</tr>`).join("")}</tbody></table>` : `<div class="empty">Select at least one courier to view results.</div>`}</div>
+    <div class="card tbl">${cols.length ? `<table class="matrix"><thead><tr><th>PIN Code</th>${cols.map(c => `<th>${logo(c)}${c.name}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr><td><b>${esc(r.destination)}</b><small>${esc(r.area)}</small></td>${cols.map(c => { const s = r.services.find(x => x.id === c.id); return `<td class="${s?.serviceable === true ? "yes" : ""}">${chip(s)}</td>`; }).join("")}</tr>`).join("")}</tbody></table>` : `<div class="empty">Select at least one courier to view results.</div>`}</div>
     <div class="card legend"><div class="ok"><span class="medal" style="background:#8be58f">${icon("check")}</span><span><b>Serviceable</b>Courier accepts the PIN</span></div><div class="warn"><span class="medal" style="background:#ffd58a">${icon("warn")}</span><span><b>Manual Check</b>Verify with courier</span></div><div class="no"><span class="medal" style="background:#f9aab6">${icon("x")}</span><span><b>Not Serviceable</b>Courier not available</span></div><div style="background:#fbe6e9">${icon("info")}<span>Results are based on the latest courier response.</span></div></div>`;
 }
 function setFilter(id) { activeFilter = id; renderMulti(); }
