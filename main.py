@@ -441,16 +441,49 @@ async def index():
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
-    body { font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif; }
-    .brand-serif { font-family: 'Playfair Display', Georgia, serif; }
-    @keyframes logoFloat {
-      0%, 100% { transform: scale(1); }
-      50% { transform: scale(1.07); }
-    }
-    .rdp-loader-logo { animation: logoFloat 1.3s ease-in-out infinite; }
+    :root { color-scheme:light; --wine:#641329; --wine-deep:#390918; --wine-mid:#841b3c; --rose:#f7e7e9; --gold:#e8b94f; --ink:#321521; --muted:#806b72; --line:#ead9dd; }
+    * { box-sizing:border-box; } html { scroll-behavior:smooth; }
+    body { font-family:'Plus Jakarta Sans',system-ui,-apple-system,sans-serif; color:var(--ink); background:transparent; min-height:100vh; }
+    body::before { content:''; position:fixed; inset:0; pointer-events:none; z-index:-1; background:radial-gradient(ellipse at 78% 0%,rgba(240,198,204,.34),transparent 34%),radial-gradient(ellipse at 5% 48%,rgba(250,226,222,.55),transparent 39%),linear-gradient(180deg,#fffaf7 0%,#fbf5f2 70%,#fffaf7 100%); }
+    body::after { content:''; position:fixed; z-index:0; pointer-events:none; left:-3%; right:-3%; bottom:-2px; height:68px; background:linear-gradient(165deg,#7d1235 0%,#570d28 58%,#3a0919 100%); clip-path:polygon(0 32%,12% 54%,27% 73%,43% 86%,57% 82%,72% 62%,87% 34%,100% 20%,100% 100%,0 100%); }
+    .brand-serif { font-family:'Playfair Display',Georgia,serif; }
+    .topbar { position:relative; overflow:visible; background:linear-gradient(105deg,#68132d 0%,#4b0c22 52%,#360817 100%); box-shadow:0 8px 28px rgba(57,9,25,.18); }
+    .topbar::before { content:''; position:absolute; width:420px; height:220px; border-radius:50%; right:28%; top:-166px; border:1px solid rgba(255,255,255,.08); background:linear-gradient(145deg,rgba(171,27,71,.25),rgba(255,255,255,0)); pointer-events:none; }
+    .topbar-inner { position:relative; z-index:1; min-height:76px; }
+    .brand-logo { width:48px;height:48px;object-fit:contain;border-radius:50%;background:#e9a928;box-shadow:0 2px 8px rgba(0,0,0,.2);border:2px solid rgba(255,220,150,.8); }
+    .top-nav-link { display:inline-flex; align-items:center; justify-content:center; gap:.6rem; min-height:76px; padding:.7rem 1.2rem; border:0; border-bottom:3px solid transparent; border-radius:0; color:rgba(255,255,255,.84); font-size:13px; font-weight:700; letter-spacing:.01em; transition:all .18s ease; white-space:nowrap; }
+    .top-nav-link:hover { background:rgba(255,255,255,.07); color:#fff; }
+    .top-nav-link.active { color:#fff; background:rgba(255,255,255,.075); border-bottom-color:#e8b94f; }
+    .premium-panel { background:linear-gradient(145deg,rgba(255,255,255,.98),rgba(255,250,248,.96)); border:1px solid #ead9dd; border-radius:20px; box-shadow:0 14px 34px rgba(82,26,42,.065),0 2px 7px rgba(82,26,42,.035); overflow:hidden; }
+    .panel-heading { background:linear-gradient(100deg,#fae8eb 0%,#f8e1e5 100%); border-bottom:1px solid #f0d9de; }
+    .courier-tile { position:relative; min-height:158px; background:linear-gradient(145deg,#fff 0%,#fffaf8 100%); border:1px solid #eadadd; border-radius:16px; box-shadow:0 5px 14px rgba(75,13,33,.035),inset 0 1px 0 rgba(255,255,255,.9); transition:transform .2s ease,box-shadow .2s ease,border-color .2s ease,background .2s ease; }
+    .courier-tile:hover { transform:translateY(-3px); box-shadow:0 14px 28px rgba(75,13,33,.09); border-color:#d5aab5; }
+    .courier-tile.is-selected { border:1.5px solid #75c99a; background:linear-gradient(145deg,#fbfffc 0%,#f0faf3 100%); box-shadow:0 5px 15px rgba(31,125,75,.055),inset 0 1px 0 #fff; }
+    .courier-tile.is-selected:hover { border-color:#43ad75; box-shadow:0 14px 28px rgba(31,125,75,.11); }
+    .courier-mark { min-height:52px; width:100%; display:flex; align-items:center; justify-content:center; line-height:1; white-space:nowrap; }
+    .courier-mark svg { display:block; width:min(100%,210px); height:48px; overflow:visible; }
+    .courier-mark-delhivery { color:#151515; font-weight:1000; letter-spacing:-.075em; transform:scaleX(.94); }
+    .courier-mark-bluedart { color:#1264a5; font-weight:1000; letter-spacing:-.06em; text-shadow:2px 0 #16844a; }
+    .courier-mark-dtdc { color:#182d69; font-weight:1000; font-style:italic; letter-spacing:-.06em; }
+    .courier-mark-indiapost { color:#d52a22; font-weight:1000; letter-spacing:-.05em; }
+    .courier-mark-shree_maruti { color:#d51d25; font-weight:1000; font-style:italic; letter-spacing:-.07em; }
+    .courier-mark-gms { color:#173b78; font-weight:1000; font-style:italic; letter-spacing:-.07em; }
+    .service-icon { background:linear-gradient(145deg,#fbe9ed,#f5dce2); color:#791b37; }
+    .soft-gold { color:#f0c76c; } .section-title { color:#59152b; letter-spacing:-.025em; }
+    .input-premium { border:1px solid #e7d4d9; background:linear-gradient(180deg,#fcf8f8,#f9f2f3); box-shadow:inset 0 1px 2px rgba(70,20,35,.025); }
+    .input-premium:focus { background:#fff; border-color:#9d5268; box-shadow:0 0 0 4px rgba(122,28,55,.09); outline:none; }
+    .primary-action { background:linear-gradient(105deg,#94143f 0%,#74112f 55%,#5b0d25 100%); box-shadow:0 8px 18px rgba(105,14,46,.2),inset 0 1px 0 rgba(255,255,255,.14); }
+    .primary-action:hover { background:linear-gradient(105deg,#a51b49 0%,#801436 55%,#650f2b 100%); transform:translateY(-1px); box-shadow:0 11px 22px rgba(105,14,46,.24); }
+    .utility-card { border:1px solid #ead9dd; border-radius:18px; background:linear-gradient(145deg,#fff 0%,#fffaf8 100%); box-shadow:0 8px 24px rgba(82,26,42,.045); }
+    .utility-dropzone { border:1.5px dashed #d8b7c0; background:linear-gradient(145deg,#fffafa,#fbf3f4); border-radius:16px; transition:all .18s ease; }
+    .utility-dropzone:hover { border-color:#a65b71; background:#fff5f7; box-shadow:0 8px 20px rgba(93,21,43,.06); }
+    .rdp-loader-logo { animation:logoFloat 1.3s ease-in-out infinite; }
+    @keyframes logoFloat { 0%,100%{transform:scale(1)} 50%{transform:scale(1.07)} }
+    @media (max-width:1023px) { .topbar-inner{padding-top:.6rem;padding-bottom:.6rem}.top-nav-link{min-height:44px;border-bottom-width:2px;border-radius:10px;padding:.55rem .8rem}.top-nav-link.active{border:1px solid rgba(255,255,255,.16);box-shadow:inset 0 -2px 0 #e8b94f}.courier-tile{min-height:140px} }
+    @media (max-width:640px) { body::after{height:38px}.brand-logo{width:40px;height:40px}.courier-mark{min-height:40px}.courier-mark svg{height:38px}.courier-tile{min-height:126px} }
   </style>
 </head>
-<body class="bg-[#FAF5F6] text-[#221419] min-h-screen antialiased overflow-x-hidden">
+<body class="text-[#2b1720] min-h-screen antialiased overflow-x-hidden">
 
   <!-- Full-Page Blurred Buffer Overlay with ONLY One Logo -->
   <div
@@ -464,47 +497,37 @@ async def index():
     />
   </div>
 
-  <!-- Top Maroon Header -->
-  <header class="relative z-40 bg-gradient-to-r from-[#5D152B] via-[#480F20] to-[#340A17] text-white px-4 sm:px-6 py-3 shadow-sm">
-    <div class="max-w-[1440px] mx-auto flex items-center justify-between gap-2">
-      <div class="flex items-center gap-2.5 min-w-0">
-        <span class="h-7 w-7 rounded-full bg-[#D89B28] text-[#340A17] brand-serif font-bold text-xs flex items-center justify-center shrink-0">
-          R
-        </span>
-        <span class="px-2 py-0.5 rounded bg-white/10 text-[11px] font-bold tracking-wider text-[#F7D794] shrink-0">
-          RDP
-        </span>
-        <div class="flex items-center gap-2 min-w-0">
-          <span class="brand-serif text-sm sm:text-base font-semibold text-white truncate">
-            Ramadevi Food Products
-          </span>
-          <span class="text-white/30 hidden md:inline">|</span>
-          <span class="text-xs text-[#F3C88B] font-medium hidden sm:inline truncate">
-            Pin code Service Checker
-          </span>
+  <!-- Premium top navigation -->
+  <header class="topbar relative z-40 text-white px-4 sm:px-6 py-3">
+    <div class="topbar-inner max-w-[1480px] mx-auto px-4 sm:px-6 flex flex-wrap lg:flex-nowrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <img src="/rdp-logo" alt="Ramadevi Food Products logo" class="brand-logo shrink-0" />
+        <div class="min-w-0 flex items-center gap-3">
+          <div class="min-w-0">
+            <div class="brand-serif text-sm sm:text-base font-bold text-white truncate">Ramadevi Food Products</div>
+            <div class="text-[10px] sm:text-[11px] text-[#f0c76c] font-semibold tracking-wide">PIN CODE SERVICE CHECKER</div>
+          </div>
+          <span class="hidden lg:block h-8 w-px bg-white/25"></span>
         </div>
       </div>
 
-      <!-- Configured: 6 Carriers Live Dropdown -->
-      <div class="relative z-50 shrink-0">
-        <button
-          id="carriers-btn"
-          type="button"
-          onclick="toggleCarriersMenu()"
-          class="inline-flex items-center gap-2 px-3 sm:px-3.5 py-1.5 rounded-full bg-[#6D2038] hover:bg-[#7D2741] border border-white/20 text-xs font-medium text-white transition cursor-pointer"
-        >
-          <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+      <nav class="order-3 w-full lg:order-2 lg:w-auto flex items-center justify-center gap-2" aria-label="Main navigation">
+        <button id="nav-pin-btn" type="button" onclick="showPinChecker()" class="top-nav-link active" aria-current="page">
+          <span class="text-base">⌖</span><span>PIN Checker</span>
+        </button>
+        <button id="nav-other-btn" type="button" onclick="showOtherServices()" class="top-nav-link" aria-current="false">
+          <span class="text-base">▦</span><span>Other Services</span><span class="text-[10px] opacity-75">⌄</span>
+        </button>
+      </nav>
+
+      <div class="relative z-50 shrink-0 order-2 lg:order-3">
+        <button id="carriers-btn" type="button" onclick="toggleCarriersMenu()" class="inline-flex items-center gap-2 px-3 sm:px-3.5 py-2 rounded-full bg-white/10 hover:bg-white/15 border border-white/20 text-[11px] sm:text-xs font-semibold text-white transition cursor-pointer">
+          <span class="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_0_3px_rgba(52,211,153,.14)]"></span>
           <span class="whitespace-nowrap">Configured: 6 Carriers Live</span>
           <span id="carriers-chevron" class="text-[10px] text-white/80 transition-transform">▼</span>
         </button>
-
-        <div
-          id="carriers-menu"
-          class="hidden fixed sm:absolute right-3 sm:right-0 mt-2 w-[calc(100vw-24px)] sm:w-72 rounded-2xl bg-white text-slate-900 shadow-2xl border border-[#EADFE2] p-3.5 z-50 space-y-2"
-        >
-          <div class="text-[11px] font-bold uppercase tracking-wider text-[#5D152B] pb-1.5 border-b border-slate-100">
-            Active Carriers (6)
-          </div>
+        <div id="carriers-menu" class="hidden fixed sm:absolute right-3 sm:right-0 mt-2 w-[calc(100vw-24px)] sm:w-72 rounded-2xl bg-white text-slate-900 shadow-2xl border border-[#EADFE2] p-3.5 z-50 space-y-2">
+          <div class="text-[11px] font-bold uppercase tracking-wider text-[#5D152B] pb-1.5 border-b border-slate-100">Active Carriers (6)</div>
           <div id="carriers-menu-list" class="space-y-1.5 text-xs"></div>
         </div>
       </div>
@@ -512,16 +535,16 @@ async def index():
   </header>
 
   <!-- VIEW 1: LANDING PAGE (Matches 3rd Image: Left Card + Right 6 Green-Selected Courier Tiles) -->
-  <main id="landing-view" class="max-w-[1440px] mx-auto px-4 sm:px-6 py-5 flex flex-col lg:flex-row gap-5 items-start">
+  <main id="landing-view" class="relative z-[1] max-w-[1480px] mx-auto px-4 sm:px-6 py-7 lg:py-8 flex flex-col lg:flex-row gap-5 lg:gap-6 items-stretch">
 
     <!-- Left Card -->
-    <aside class="w-full lg:w-[31%] shrink-0 bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 space-y-4">
+    <aside class="premium-panel w-full lg:w-[30%] xl:w-[29%] shrink-0 p-5 sm:p-6 lg:p-7 space-y-5">
       <div class="flex items-start gap-2.5">
         <span class="h-8 w-8 rounded-full bg-[#FBE9EE] text-[#7A1C37] flex items-center justify-center text-sm shrink-0 mt-0.5">
           📍
         </span>
         <div>
-          <h1 class="text-base font-extrabold text-[#221419] leading-tight">Destination PIN Code</h1>
+          <h1 class="section-title text-lg sm:text-xl font-extrabold leading-tight">Destination PIN Code</h1>
           <p class="text-xs text-slate-500 mt-0.5">Enter valid 6-digit pin code</p>
         </div>
       </div>
@@ -535,7 +558,7 @@ async def index():
             value="516360"
             placeholder="516360"
             onkeydown="if(event.key==='Enter') runCheck('landing')"
-            class="w-full h-11 pl-9 pr-9 rounded-xl bg-[#FAF6F7] border border-[#E6D7DC] text-sm font-bold tracking-wider text-[#221419] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#7A1C37]/25 focus:border-[#7A1C37]"
+            class="input-premium w-full h-12 pl-10 pr-10 rounded-xl text-base font-extrabold tracking-wider text-[#421021] transition"
           />
           <button
             type="button"
@@ -554,7 +577,7 @@ async def index():
       <button
         type="button"
         onclick="runCheck('landing')"
-        class="w-full h-11 px-4 rounded-xl bg-[#7A1C37] hover:bg-[#64152C] text-white text-sm font-semibold shadow-xs flex items-center justify-center gap-2 transition cursor-pointer"
+        class="primary-action w-full h-12 px-4 rounded-xl text-white text-sm font-extrabold flex items-center justify-center gap-2 transition cursor-pointer"
       >
         <span>🔍</span>
         <span id="landing-check-btn-label">Check 6 Couriers</span>
@@ -581,11 +604,11 @@ async def index():
     </aside>
 
     <!-- Right Card: 6 Courier Tiles (Selected turns green) -->
-    <section class="w-full lg:w-[69%] flex-1 min-w-0 bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#F3EAED]">
+    <section class="premium-panel w-full lg:flex-1 min-w-0 p-5 sm:p-6 lg:p-7 space-y-5">
+      <div class="-mx-5 -mt-5 sm:-mx-6 sm:-mt-6 lg:-mx-7 lg:-mt-7 mb-1 px-5 sm:px-6 lg:px-7 py-4 panel-heading flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
           <span class="text-sm">📦</span>
-          <h2 class="text-base font-extrabold text-[#221419]">Select Couriers to Check Availability</h2>
+          <h2 class="section-title text-lg sm:text-xl font-extrabold">Select Couriers to Check Availability</h2>
           <span id="landing-selected-pill" class="text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
             6 selected ✓
           </span>
@@ -596,7 +619,7 @@ async def index():
         </div>
       </div>
 
-      <div id="landing-courier-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5"></div>
+      <div id="landing-courier-grid" class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3.5 lg:gap-4"></div>
 
       <div class="pt-3 border-t border-[#F3EAED] flex items-center justify-center gap-2 text-xs text-slate-500">
         <span class="h-4 w-4 rounded-full border border-slate-300 text-[10px] font-bold flex items-center justify-center">i</span>
@@ -606,46 +629,62 @@ async def index():
 
   </main>
 
-  <!-- LANDING PAGE: REPORT SERVICE + MASTER DATA MODULES -->
-  <section id="landing-tools" class="max-w-[1440px] mx-auto px-4 sm:px-6 pb-6 grid grid-cols-1 lg:grid-cols-2 gap-5">
-    <article class="bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 flex flex-col gap-3">
-      <div class="flex items-start gap-3">
-        <span class="h-11 w-11 rounded-xl bg-[#FBE9EE] text-[#7A1C37] flex items-center justify-center text-xl shrink-0">📊</span>
-        <div class="min-w-0">
-          <h2 class="text-base font-extrabold text-[#221419]">Report Service</h2>
-          <p class="text-xs text-slate-500 mt-1">Generate a PIN-wise report with courier availability, delivery estimates and COD details.</p>
+  <!-- OTHER SERVICES: separate navigation destination; kept out of the PIN-checker landing page -->
+  <main id="other-services-view" class="hidden relative z-[1] max-w-[1480px] mx-auto px-4 sm:px-6 py-7 space-y-6">
+    <section class="premium-panel overflow-hidden">
+      <div class="panel-heading px-5 sm:px-7 py-5 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <p class="text-[10px] font-extrabold uppercase tracking-[.18em] text-[#8a314d]">Workspace tools</p>
+          <h1 class="text-xl sm:text-2xl font-extrabold text-[#541328] mt-1">Other Services</h1>
+          <p class="text-xs sm:text-sm text-[#76515e] mt-1">Reporting and internal PIN master-data utilities</p>
         </div>
+        <button type="button" onclick="showPinChecker()" class="h-10 px-4 rounded-xl bg-white/80 hover:bg-white border border-[#e8cbd2] text-[#68172f] text-xs font-bold transition">← Back to PIN Checker</button>
       </div>
-      <div class="rounded-xl bg-[#FAF6F7] border border-[#F0E5E9] p-3 text-xs text-slate-600">
-        Reports become available after a courier serviceability check. Export the latest completed check whenever you need it.
-      </div>
-      <div class="flex flex-wrap items-center gap-2 mt-auto">
-        <button id="landing-report-btn" type="button" onclick="downloadServiceReport()" disabled class="h-10 px-4 rounded-xl bg-[#7A1C37] hover:bg-[#64152C] disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold transition">Download Latest Report</button>
-        <span id="report-state" class="text-[11px] text-slate-400">No report generated yet</span>
-      </div>
-    </article>
+      <div class="p-5 sm:p-7 grid grid-cols-1 xl:grid-cols-2 gap-5">
+        <article class="utility-card p-5 sm:p-6 flex flex-col gap-4">
+          <div class="flex items-start gap-3">
+            <span class="service-icon h-12 w-12 rounded-2xl flex items-center justify-center text-2xl shrink-0">▤</span>
+            <div class="min-w-0">
+              <p class="text-[10px] font-extrabold uppercase tracking-[.16em] text-[#a06a36]">Reports & exports</p>
+              <h2 class="text-lg font-extrabold text-[#421021] mt-1">Report Service</h2>
+              <p class="text-xs leading-relaxed text-slate-500 mt-1">Generate a downloadable Excel report containing PIN-wise courier availability, delivery estimates and COD details from your latest completed check.</p>
+            </div>
+          </div>
+          <div class="rounded-xl bg-[#fbf5f4] border border-[#f0e2e2] p-4 text-xs leading-relaxed text-[#755b62]">
+            <div class="font-bold text-[#5d152b] mb-1">Report includes</div>
+            Destination PIN · Area · Courier · Serviceability status · Delivery estimate · COD information
+          </div>
+          <div class="mt-auto flex flex-wrap items-center gap-3">
+            <button id="landing-report-btn" type="button" onclick="downloadServiceReport()" disabled class="h-11 px-5 rounded-xl bg-gradient-to-r from-[#8c173c] to-[#64132f] hover:from-[#751331] hover:to-[#4f0d23] disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-extrabold shadow-[0_7px_16px_rgba(104,19,47,.18)] transition">↓ Download Latest Report</button>
+            <span id="report-state" class="text-[11px] text-slate-400" aria-live="polite">No report generated yet</span>
+          </div>
+        </article>
 
-    <article class="bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 flex flex-col gap-3">
-      <div class="flex items-start gap-3">
-        <span class="h-11 w-11 rounded-xl bg-[#FFF5E8] text-[#9A5B12] flex items-center justify-center text-xl shrink-0">📁</span>
-        <div class="min-w-0">
-          <h2 class="text-base font-extrabold text-[#221419]">Upload Master Data</h2>
-          <p class="text-xs text-slate-500 mt-1">Upload your internal PIN-code master to validate and compare records locally.</p>
-        </div>
+        <article class="utility-card p-5 sm:p-6 flex flex-col gap-4">
+          <div class="flex items-start gap-3">
+            <span class="h-12 w-12 rounded-2xl bg-gradient-to-br from-[#fff0d9] to-[#f9e5c5] text-[#95601b] flex items-center justify-center text-2xl shrink-0">⇧</span>
+            <div class="min-w-0">
+              <p class="text-[10px] font-extrabold uppercase tracking-[.16em] text-[#a06a36]">Internal operations</p>
+              <h2 class="text-lg font-extrabold text-[#421021] mt-1">Upload Master Data</h2>
+              <p class="text-xs leading-relaxed text-slate-500 mt-1">Upload your internal PIN-code master file to preview, validate and compare PINs against the latest courier check.</p>
+            </div>
+          </div>
+          <label for="master-file-input" class="utility-dropzone p-7 flex flex-col items-center justify-center text-center gap-2 cursor-pointer transition">
+            <span class="h-12 w-12 rounded-full bg-[#f8e7eb] text-[#7a1c37] flex items-center justify-center text-2xl">↑</span>
+            <span class="text-sm font-extrabold text-[#5d152b]">Choose master data file</span>
+            <span class="text-[11px] text-slate-500">Supported formats: CSV, XLS, XLSX</span>
+            <span class="text-[10px] text-slate-400">A column containing 6-digit PIN codes is required</span>
+          </label>
+          <input id="master-file-input" type="file" accept=".csv,.xls,.xlsx" class="hidden" onchange="handleMasterUpload(event)" />
+          <div id="master-upload-state" class="text-[11px] text-slate-500" aria-live="polite">No master data uploaded</div>
+          <div id="master-preview" class="hidden space-y-2"></div>
+        </article>
       </div>
-      <label for="master-file-input" class="rounded-xl border-2 border-dashed border-[#E6D7DC] bg-[#FAF6F7] hover:bg-[#F6EEF1] p-4 flex flex-col items-center justify-center text-center gap-1 cursor-pointer transition">
-        <span class="text-2xl text-[#7A1C37]">⬆</span>
-        <span class="text-xs font-bold text-[#5D152B]">Choose master data file</span>
-        <span class="text-[11px] text-slate-500">CSV, XLS or XLSX · PIN code column required</span>
-      </label>
-      <input id="master-file-input" type="file" accept=".csv,.xls,.xlsx" class="hidden" onchange="handleMasterUpload(event)" />
-      <div id="master-upload-state" class="text-[11px] text-slate-500" aria-live="polite">No master data uploaded</div>
-      <div id="master-preview" class="hidden space-y-2"></div>
-    </article>
-  </section>
+    </section>
+  </main>
 
   <!-- VIEW 2A: SINGLE PIN VIEW (Matches 4th Image: Top Horizontal PIN + Horizontal Courier Row + Results Below) -->
-  <main id="single-pin-view" class="hidden max-w-[1440px] mx-auto px-4 sm:px-6 py-5 space-y-4">
+  <main id="single-pin-view" class="hidden relative z-[1] max-w-[1480px] mx-auto px-4 sm:px-6 py-5 space-y-4">
 
     <section class="bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-4 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
       <div class="flex items-center gap-3 flex-1 min-w-0">
@@ -701,7 +740,7 @@ async def index():
   </main>
 
   <!-- VIEW 2B: MULTI-PIN VIEW (Matches 5th Image: Left Sidebar + Right Filter Pills & Matrix Table) -->
-  <main id="multi-pin-view" class="hidden max-w-[1440px] mx-auto px-4 sm:px-6 py-5 flex flex-col lg:flex-row gap-5 items-start">
+  <main id="multi-pin-view" class="hidden relative z-[1] max-w-[1480px] mx-auto px-4 sm:px-6 py-5 flex flex-col lg:flex-row gap-5 items-start">
 
     <!-- Left Sidebar -->
     <aside class="w-full lg:w-[30%] shrink-0 bg-white rounded-2xl border border-[#ECE1E4] shadow-2xs p-5 space-y-4">
@@ -786,6 +825,18 @@ async def index():
       { id: "shree_maruti", name: "Shree Maruti", sub: "Regional Network", mark: "SHREE MARUTI", markCls: "font-extrabold tracking-tight text-[#991B1B]" },
       { id: "gms", name: "GMS", sub: "Courier & Gold", mark: "GMS", markCls: "font-black text-[#1D4ED8]" },
     ];
+
+    function courierLogo(c) {
+      const logos = {
+        delhivery: `<svg viewBox="0 0 230 54" role="img" aria-label="Delhivery logo"><text x="4" y="39" font-family="Arial, sans-serif" font-size="34" font-weight="900" letter-spacing="-2.1" fill="#171717">DELHIVERY</text><rect x="177" y="8" width="8" height="8" rx="1" fill="#d9282f"/></svg>`,
+        bluedart: `<svg viewBox="0 0 230 54" role="img" aria-label="Blue Dart logo"><text x="4" y="37" font-family="Arial, sans-serif" font-size="31" font-weight="900" letter-spacing="-1.8" fill="#1266a5">BLUE</text><text x="82" y="37" font-family="Arial, sans-serif" font-size="31" font-weight="900" letter-spacing="-1.8" fill="#16824a">DART</text><path d="M166 9 L202 27 L166 45 L176 27 Z" fill="#0872b9"/><path d="M177 15 L207 27 L177 39 L185 27 Z" fill="#0d4f91"/></svg>`,
+        dtdc: `<svg viewBox="0 0 230 54" role="img" aria-label="DTDC logo"><text x="6" y="39" font-family="Arial, sans-serif" font-size="39" font-style="italic" font-weight="900" letter-spacing="-2.5" fill="#1c2b69">DTDC</text><path d="M137 7 H192 L215 27 L192 47 H137 L158 27 Z" fill="#d92732"/><path d="M157 11 H187 L207 27 L187 43 H157 L177 27 Z" fill="#202e70"/></svg>`,
+        indiapost: `<svg viewBox="0 0 230 54" role="img" aria-label="India Post logo"><path d="M16 12 C64 8 91 18 119 6 C96 29 67 32 16 22 C59 25 85 34 113 23 C88 43 57 42 16 30" fill="none" stroke="#e4ad16" stroke-width="6" stroke-linecap="round"/><path d="M17 18 C55 15 82 23 108 13 C84 34 54 33 17 25" fill="none" stroke="#d92732" stroke-width="6" stroke-linecap="round"/></svg>`,
+        shree_maruti: `<svg viewBox="0 0 230 54" role="img" aria-label="Shree Maruti logo"><path d="M20 40 C59 5 88 8 128 5 C95 20 73 26 20 40" fill="#e1262f"/><path d="M35 44 C75 21 103 20 145 18 C111 34 79 39 35 44" fill="#e1262f"/><path d="M48 49 C85 36 113 34 151 32 C118 45 88 49 48 49" fill="#c91d2a"/></svg>`,
+        gms: `<svg viewBox="0 0 230 54" role="img" aria-label="GMS logo"><path d="M18 35 C49 -1 111 -3 157 8" fill="none" stroke="#d92532" stroke-width="7" stroke-linecap="round"/><text x="64" y="42" font-family="Arial, sans-serif" font-size="39" font-style="italic" font-weight="900" letter-spacing="-2" fill="#173b78">GMS</text></svg>`
+      };
+      return logos[c.id] || `<span class="font-extrabold">${c.name}</span>`;
+    }
 
     const RECENT_KEY = "ramadevi_rdp_recent_v3";
     let selected = new Set(COURIERS.map(c => c.id));
@@ -913,9 +964,9 @@ async def index():
           <button
             type="button"
             onclick="toggleCourier('${c.id}')"
-            class="relative text-left rounded-2xl border-2 p-4 flex flex-col items-center justify-center text-center gap-1.5 min-h-[126px] transition cursor-pointer ${
+            class="courier-tile ${on ? "is-selected" : ""} relative text-left rounded-2xl p-4 sm:p-5 flex flex-col items-center justify-center text-center gap-2 min-h-[158px] cursor-pointer ${
               on
-                ? "border-emerald-500 bg-emerald-50/75 shadow-2xs"
+                ? "border-emerald-500/70 bg-[#f0faf4] shadow-[0_5px_16px_rgba(22,101,52,.06)]"
                 : "border-[#E9DCE0] bg-[#FAF6F7] hover:bg-[#F2E9EC]"
             }"
           >
@@ -924,9 +975,9 @@ async def index():
             }">
               ${on ? "✓" : ""}
             </span>
-            <div class="text-sm ${c.markCls}">${c.mark}</div>
-            <div class="text-sm font-bold text-[#221419]">${c.name}</div>
-            <div class="text-[11px] text-slate-500">${c.sub}</div>
+            <div class="courier-mark courier-mark-${c.id}">${courierLogo(c)}</div>
+            <div class="text-sm sm:text-base font-extrabold text-[#421021]">${c.name}</div>
+            <div class="text-xs text-[#806b72] font-medium">${c.sub}</div>
           </button>
         `;
       }).join("");
@@ -991,6 +1042,35 @@ async def index():
       renderAllCourierSelectors();
     }
 
+    function setTopNav(active) {
+      const pin = document.getElementById("nav-pin-btn");
+      const other = document.getElementById("nav-other-btn");
+      if (!pin || !other) return;
+      pin.classList.toggle("active", active === "pin");
+      other.classList.toggle("active", active === "other");
+      pin.setAttribute("aria-current", active === "pin" ? "page" : "false");
+      other.setAttribute("aria-current", active === "other" ? "page" : "false");
+    }
+
+    function showOtherServices() {
+      ["landing-view", "single-pin-view", "multi-pin-view"].forEach(id => document.getElementById(id).classList.add("hidden"));
+      document.getElementById("other-services-view").classList.remove("hidden");
+      setTopNav("other");
+      document.getElementById("carriers-menu").classList.add("hidden");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    function showPinChecker() {
+      document.getElementById("other-services-view").classList.add("hidden");
+      ["landing-view", "single-pin-view", "multi-pin-view"].forEach(id => document.getElementById(id).classList.add("hidden"));
+      if (lastData && activeMode === "single") document.getElementById("single-pin-view").classList.remove("hidden");
+      else if (lastData && activeMode === "multi") document.getElementById("multi-pin-view").classList.remove("hidden");
+      else document.getElementById("landing-view").classList.remove("hidden");
+      setTopNav("pin");
+      document.getElementById("carriers-menu").classList.add("hidden");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
     function resetAll() {
       selected = new Set(COURIERS.map(c => c.id));
       activeFilter = "all";
@@ -1006,7 +1086,9 @@ async def index():
       ["landing-error", "single-error", "multi-error"].forEach(id => document.getElementById(id).classList.add("hidden"));
       document.getElementById("single-pin-view").classList.add("hidden");
       document.getElementById("multi-pin-view").classList.add("hidden");
+      document.getElementById("other-services-view").classList.add("hidden");
       document.getElementById("landing-view").classList.remove("hidden");
+      setTopNav("pin");
       renderAllCourierSelectors();
     }
 
@@ -1252,8 +1334,10 @@ async def index():
         if (reportState) reportState.textContent = `Ready · ${destinations.length} PIN code(s)`;
         activeFilter = "all";
         document.getElementById("landing-view").classList.add("hidden");
+        document.getElementById("other-services-view").classList.add("hidden");
         document.getElementById("single-pin-view").classList.add("hidden");
         document.getElementById("multi-pin-view").classList.add("hidden");
+        setTopNav("pin");
 
         if (destinations.length === 1) {
           activeMode = "single";
@@ -1279,6 +1363,7 @@ async def index():
     renderCarriersMenu();
     renderAllCourierSelectors();
     renderRecent();
+    setTopNav("pin");
   </script>
 </body>
 </html>
