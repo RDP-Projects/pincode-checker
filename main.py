@@ -216,22 +216,62 @@ async def check_bluedart(destination: str, client: httpx.AsyncClient) -> dict[st
 
 
 async def check_dtdc(destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
-    code, text = await _fetch_radar(destination, client)
-    if code == 200 and text:
-        return _extract_radar_data(
-            text,
-            "DTDC",
-            ["DTDC"],
-            default_eta="Delivery: 1-2 Days",
-            default_cod="COD: Supported (₹50,000)",
-            default_serviceable=None,
-        )
-    return {
+    """DTDC's own PIN serviceability API (the one behind dtdc.com > Support > Service Guide)."""
+    manual = {
         "status": "manual_check",
         "serviceable": None,
         "delivery_text": "Delivery: 1-2 Days",
         "cod_text": "COD: Supported (₹50,000)",
     }
+    # DTDC needs a pickup PIN as well. Set DTDC_ORIGIN_PINCODE in Vercel to your dispatch PIN.
+    origin = (os.getenv("DTDC_ORIGIN_PINCODE") or "").strip()
+    if not re.fullmatch(r"\d{6}", origin):
+        origin = "110001"
+    try:
+        resp = await client.post(
+            "https://www.dtdc.com/wp-json/custom/v1/dtdc-pincode/",
+            json={"orgPincode": origin, "desPincode": destination},
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                "Accept": "application/json, text/plain, */*",
+                "Origin": "https://www.dtdc.com",
+                "Referer": "https://www.dtdc.com/support-service-guide/",
+            },
+        )
+        data = resp.json() if resp.status_code == 200 else None
+    except Exception as exc:
+        logging.warning("DTDC lookup failed for %s: %r", destination, exc)
+        return manual
+
+    rows = data.get("PIN_CITY") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        logging.warning("DTDC: unexpected reply for %s (HTTP %s): %s", destination, resp.status_code, resp.text[:200])
+        return manual
+
+    row = next(
+        (x for x in rows if isinstance(x, dict) and str(x.get("PIN") or "").strip() == destination),
+        None,
+    )
+    if row is None and destination == origin and rows and isinstance(rows[0], dict):
+        row = rows[0]
+    if row is None or not str(row.get("CITY") or "").strip():
+        return {
+            "status": "checked",
+            "serviceable": False,
+            "delivery_text": "Delivery: Unavailable",
+            "cod_text": "COD: Not Available",
+        }
+
+    coverage = str(row.get("PARTIALSERV_AREA_AND_CITY") or "").strip().upper()
+    if coverage == "FULLY SERVICEABLE":
+        return {
+            "status": "checked",
+            "serviceable": True,
+            "delivery_text": "Delivery: 1-2 Days",
+            "cod_text": "COD: Supported (₹50,000)",
+        }
+    # Partly serviceable: DTDC covers only some areas of this PIN.
+    return {**manual, "delivery_text": f"Delivery: {coverage.title() or 'Partially serviceable'}"}
 
 
 async def check_indiapost(destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
