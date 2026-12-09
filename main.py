@@ -749,6 +749,25 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
   #loader { background:rgba(251,247,247,.72); } .disc { box-shadow:0 16px 50px rgba(80,40,55,.14); } .disc::after { background:conic-gradient(from 0deg,rgba(230,189,124,0) 0 25%,#e6bd7c 65%,#a65a74 100%); }
   .wave { height:4.6rem; }
 
+
+  /* ---------- v4: empty inputs, full-screen fit, taller header ---------- */
+  .field input::placeholder, .field textarea::placeholder { color:var(--wine); opacity:.28; font-weight:500; }
+  .top { height:4.815rem; } .brand img { width:3.1rem; height:3.1rem; } .brand b { font-size:1.155rem; } .brand span { font-size:1.02rem; } .tab { font-size:1.03rem; } .tab .i { font-size:1.18rem; } .pill { height:2.4rem; font-size:.93rem; }
+  .top-in, main { max-width:1800px; } .top-in { padding:0 1.6rem; } main { padding:1.2rem 1.6rem 1rem; } #v-single,#v-multi { padding-top:1.2rem; padding-bottom:1rem; }
+  .landing, .single, .multi { gap:1rem; }
+  .wave { height:3.4rem; }
+  @media (min-width:1024px) and (min-height:600px) {
+    main:not([hidden]) { display:flex; flex-direction:column; }
+    main > .landing, main > .single, main > .multi, main > .card { flex:1 1 auto; }
+    .landing { grid-template-rows:minmax(0,1fr); }
+    .landing > section:last-child { display:flex; flex-direction:column; }
+    .tiles { flex:1; grid-template-rows:repeat(2,minmax(9.5rem,1fr)); grid-auto-rows:unset; }
+    .single { grid-template-rows:auto minmax(0,1fr) auto; }
+    .s-res { display:flex; flex-direction:column; } .cards { flex:1; grid-auto-rows:minmax(0,1fr); } .rc-card { align-content:space-evenly; }
+    .multi { align-items:stretch; } .multi > .col:first-child { grid-template-rows:auto 1fr; } .multi > .col:first-child .fast { align-self:stretch; }
+    #m-res { grid-template-rows:auto auto minmax(0,1fr) auto; } #m-res .tbl { display:flex; } #m-res .matrix { height:min(100%, calc(6rem + var(--rows,3) * 5.4rem)); } .matrix thead tr { height:1%; }
+    #v-other > .card { display:flex; flex-direction:column; } .o-grid { flex:1; }
+  }
   @media (max-width:1359px) { .brand i,.brand span { display:none; } .cards { grid-template-columns:repeat(2,minmax(0,1fr)); } .multi,.single { grid-template-columns:20.5rem minmax(0,1fr); } .s-tiles { grid-template-columns:repeat(3,minmax(0,1fr)); } .m-pin .p-head p { white-space:normal; } .landing { grid-template-columns:21.5rem minmax(0,1fr); } .legend { grid-template-columns:1fr 1fr; } }
   @media (max-width:1023px) {
     html { font-size:14.5px; }
@@ -813,7 +832,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
 <main id="v-landing"><div class="landing">
   <section class="card l-left">
     <div class="l-head"><svg class="i solid"><use href="#pin"/></svg><div><h1>Destination PIN Code</h1><p>Enter valid 6-digit pin code</p></div></div>
-    <div class="field"><svg class="i solid"><use href="#pin"/></svg><input id="in-landing" inputmode="text" autocomplete="off" aria-label="Destination PIN codes" value="516360" placeholder="516360" onkeydown="enter(event,'landing')" /><button type="button" class="x" aria-label="Clear" onclick="clearIn('landing')"><svg class="i"><use href="#x"/></svg></button></div>
+    <div class="field"><svg class="i solid"><use href="#pin"/></svg><input id="in-landing" inputmode="text" autocomplete="off" aria-label="Destination PIN codes" value="" placeholder="516360" onkeydown="enter(event,'landing')" /><button type="button" class="x" aria-label="Clear" onclick="clearIn('landing')"><svg class="i"><use href="#x"/></svg></button></div>
     <div id="er-landing" class="err" role="alert" hidden></div>
     <div class="hint"><svg class="i"><use href="#info"/></svg>You can enter up to 10 PIN codes</div>
     <button type="button" class="go" onclick="runCheck('landing')"><svg class="i"><use href="#search"/></svg><span id="go-label"></span><svg class="i"><use href="#right"/></svg></button>
@@ -833,7 +852,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
 <main id="v-single" hidden><div class="single res" style="padding:0">
   <section class="card s-pin">
     <div class="p-head"><svg class="i solid"><use href="#pin"/></svg><div><h2>Destination PIN Code</h2><p>Enter valid 6-digit pin code</p></div><button type="button" class="link" onclick="resetAll()"><svg class="i"><use href="#reset"/></svg>Reset</button></div>
-    <div class="field"><svg class="i solid"><use href="#pin"/></svg><input id="in-single" autocomplete="off" aria-label="Destination PIN codes" onkeydown="enter(event,'single')" /><button type="button" class="x" aria-label="Clear" onclick="clearIn('single')"><svg class="i"><use href="#x"/></svg></button></div>
+    <div class="field"><svg class="i solid"><use href="#pin"/></svg><input id="in-single" autocomplete="off" placeholder="516360" aria-label="Destination PIN codes" onkeydown="enter(event,'single')" /><button type="button" class="x" aria-label="Clear" onclick="clearIn('single')"><svg class="i"><use href="#x"/></svg></button></div>
     <div id="er-single" class="err" role="alert" hidden></div>
     <button type="button" class="go" onclick="runCheck('single')"><svg class="i"><use href="#search"/></svg>Check Courier Services<svg class="i"><use href="#arrow"/></svg></button>
   </section>
@@ -847,7 +866,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
   <div class="col">
     <section class="card m-pin">
       <div class="p-head"><svg class="i solid"><use href="#pin"/></svg><div><h2>Destination PIN Code(s)</h2><p>One or more PIN codes, comma separated</p></div></div>
-      <div class="field"><textarea id="in-multi" aria-label="Destination PIN codes" onkeydown="enter(event,'multi')"></textarea><button type="button" class="x" aria-label="Clear" onclick="clearIn('multi')"><svg class="i"><use href="#x"/></svg></button></div>
+      <div class="field"><textarea id="in-multi" placeholder="516360, 500001, 110001" aria-label="Destination PIN codes" onkeydown="enter(event,'multi')"></textarea><button type="button" class="x" aria-label="Clear" onclick="clearIn('multi')"><svg class="i"><use href="#x"/></svg></button></div>
       <div id="er-multi" class="err" role="alert" hidden></div>
       <div class="hint"><svg class="i"><use href="#info"/></svg>You can enter up to 10 PIN codes<button type="button" class="link" style="margin-left:auto" onclick="resetAll()">Reset</button></div>
       <button type="button" class="go" onclick="runCheck('multi')"><svg class="i"><use href="#search"/></svg>Check Courier Services<svg class="i"><use href="#arrow"/></svg></button>
@@ -927,7 +946,7 @@ function enter(e, src) { if (e.key === "Enter") { e.preventDefault(); runCheck(s
 function clearIn(src) { $("in-" + src).value = ""; $("er-" + src).hidden = true; $("in-" + src).focus(); }
 function resetAll() {
   selected = new Set(COURIERS.map(c => c.id)); activeFilter = "all"; lastData = null; mode = "landing";
-  $("in-landing").value = "516360"; $("report-btn").disabled = true; $("report-state").textContent = "Run a PIN check first to create a report";
+  $("in-landing").value = ""; $("report-btn").disabled = true; $("report-state").textContent = "Run a PIN check first to create a report";
   ["landing","single","multi"].forEach(s => $("er-" + s).hidden = true);
   renderSelectors(); show("landing");
 }
@@ -1004,7 +1023,7 @@ function renderMulti() {
   const pill = (id, n) => `<button type="button" class="${activeFilter === id ? "on" : ""}" aria-pressed="${activeFilter === id}" onclick="setFilter('${id}')">${n}</button>`;
   $("m-res").innerHTML = `<div class="band done"><span class="medal">${icon("check")}</span><div><h2>Serviceability Check Complete</h2><p>Results for ${rows.length} PIN Codes • ${act.length} ${act.length === 1 ? "Courier" : "Couriers"}</p></div><button type="button" class="small-btn" onclick="downloadServiceReport()">${icon("dl")}Export Results</button></div>
     <div class="filters">${pill("all", "All")}${act.map(c => pill(c.id, c.name)).join("")}</div>
-    <div class="card tbl">${cols.length ? `<table class="matrix"><thead><tr><th>PIN Code</th>${cols.map(c => `<th>${logo(c)}${c.name}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr><td><b>${esc(r.destination)}</b><small>${esc(r.area)}</small></td>${cols.map(c => { const s = r.services.find(x => x.id === c.id); return `<td class="${s?.serviceable === true ? "yes" : ""}">${chip(s)}</td>`; }).join("")}</tr>`).join("")}</tbody></table>` : `<div class="empty">Select at least one courier to view results.</div>`}</div>
+    <div class="card tbl">${cols.length ? `<table class="matrix" style="--rows:${rows.length}"><thead><tr><th>PIN Code</th>${cols.map(c => `<th>${logo(c)}${c.name}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr><td><b>${esc(r.destination)}</b><small>${esc(r.area)}</small></td>${cols.map(c => { const s = r.services.find(x => x.id === c.id); return `<td class="${s?.serviceable === true ? "yes" : ""}">${chip(s)}</td>`; }).join("")}</tr>`).join("")}</tbody></table>` : `<div class="empty">Select at least one courier to view results.</div>`}</div>
     <div class="card legend"><div class="ok"><span class="medal" style="background:#8be58f">${icon("check")}</span><span><b>Serviceable</b>Courier accepts the PIN</span></div><div class="warn"><span class="medal" style="background:#ffd58a">${icon("warn")}</span><span><b>Manual Check</b>Verify with courier</span></div><div class="no"><span class="medal" style="background:#f9aab6">${icon("x")}</span><span><b>Not Serviceable</b>Courier not available</span></div><div style="background:#fbe6e9">${icon("info")}<span>Results are based on the latest courier response.</span></div></div>`;
 }
 function setFilter(id) { activeFilter = id; renderMulti(); }
