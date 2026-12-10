@@ -323,7 +323,40 @@ def _bluedart_sanitize(text: str, secrets: list[str], limit: int = 800) -> str:
     return out[:limit] + ("…" if len(out) > limit else "")
 
 
-async def _bluedart_call(client: httpx.AsyncClient, stage: str, method: str, url: str, secrets: list[str], **kw: Any) -> httpx.Response:
+def _bluedart_payload_for_log(payload: dict[str, Any]) -> str:
+    prof = payload.get("profile") or {}
+    safe = {
+        "pinCode": payload.get("pinCode"),
+        "profile": {
+            "LoginID": f"[set, {len(str(prof.get('LoginID') or ''))} chars]" if prof.get("LoginID") else "[MISSING]",
+            "LicenceKey": f"[set, {len(str(prof.get('LicenceKey') or ''))} chars]" if prof.get("LicenceKey") else "[MISSING]",
+            "Api_type": prof.get("Api_type"),
+        },
+    }
+    return json.dumps(safe, separators=(",", ":"))
+
+
+def _bluedart_error_text(body: Any, raw: str) -> str:
+    """Blue Dart's own error wording, from whichever field it used."""
+    msgs: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(k, str) and k.lower() in ("errormessage", "message", "faultstring", "title", "error", "error_description", "detail", "statusinformation") and isinstance(v, (str, int)) and str(v).strip():
+                    msgs.append(str(v).strip())
+                else:
+                    walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(body)
+    msgs = [m for m in dict.fromkeys(msgs) if m.lower() not in ("valid", "success")]
+    return "; ".join(msgs) or re.sub(r"\s+", " ", raw or "").strip()[:300] or "(empty response)"
+
+
+async def _bluedart_call(client: httpx.AsyncClient, stage: str, method: str, url: str, secrets: list[str], log_body: str = "", **kw: Any) -> httpx.Response:
     """One Blue Dart request with a safe diagnostic log line (no credentials, tokens or keys)."""
     started = time.perf_counter()
     try:
@@ -336,8 +369,10 @@ async def _bluedart_call(client: httpx.AsyncClient, stage: str, method: str, url
         raise BlueDartError(f"Could not reach Blue Dart ({stage}: {exc.__class__.__name__}).")
     ms = (time.perf_counter() - started) * 1000
     level = logging.INFO if resp.status_code == 200 else logging.WARNING
-    _bd_log.log(level, "BlueDart stage=%s %s %s -> HTTP %s in %.0f ms | body: %s",
-                stage, method, url, resp.status_code, ms, _bluedart_sanitize(resp.text, secrets))
+    _bd_log.log(level, "BlueDart stage=%s %s %s%s -> HTTP %s (%s) in %.0f ms | response body: %s",
+                stage, method, url, f" | request body: {log_body}" if log_body else "", resp.status_code,
+                resp.headers.get("content-type", "no content-type"), ms,
+                _bluedart_sanitize(resp.text, secrets, limit=6000) or "(empty)")
     return resp
 
 
@@ -443,15 +478,25 @@ async def bluedart_pincode_services(destination: str, client: httpx.AsyncClient)
     """Calls Blue Dart's GetServicesforPincode. Raises BlueDartError when the check fails."""
     if not re.fullmatch(r"\d{6}", destination or ""):
         raise BlueDartError("Enter a valid 6-digit pincode.")
+    report = _bluedart_config_report()
+    _bd_log.info("BlueDart env check: %s", "; ".join(
+        f"{k}={'set' if v.get('set') else 'MISSING'}({v.get('length', 0)} chars{', ' + ', '.join(v['issues']) if v.get('issues') else ''})" if "set" in v else f"{k}={v['value']} [{v['source']}]"
+        for k, v in report.items()))
     cfg = _bluedart_config()
     payload = {
         "pinCode": destination,
         "profile": {"LoginID": cfg["login_id"], "LicenceKey": cfg["licence_key"], "Api_type": cfg["api_type"]},
     }
     for attempt in (1, 2):
-        token = await _bluedart_jwt(client, cfg, force=attempt == 2)  # pincode call only after a valid token
+        try:
+            token = await _bluedart_jwt(client, cfg, force=attempt == 2)  # pincode call only after a valid token
+        except BlueDartError:
+            _bd_log.warning("BlueDart JWT generation: FAILED (pincode request not sent)")
+            raise
+        _bd_log.info("BlueDart JWT generation: OK (expires in %s min)", round((_bluedart_token["exp"] - time.time()) / 60))
         resp = await _bluedart_call(
             client, "pincode", "POST", cfg["base"] + "/finder/v1/GetServicesforPincode", _bluedart_secrets(cfg, token),
+            log_body=_bluedart_payload_for_log(payload),
             content=json.dumps(payload, separators=(",", ":")).encode(),
             headers={"Content-Type": "application/json", "Accept": "application/json", "JWTToken": token},
         )
@@ -466,17 +511,24 @@ async def bluedart_pincode_services(destination: str, client: httpx.AsyncClient)
             _bd_log.warning("BlueDart stage=pincode: token rejected (HTTP %s), fetching a new token and retrying once", resp.status_code)
             continue
         if resp.status_code != 200:
-            # Blue Dart sometimes answers a pincode-level error with a non-200 status and a JSON body.
-            if isinstance(body, dict) and body:
-                try:
-                    return _parse_bluedart(destination, body)
-                except BlueDartError:
-                    pass
-            raise BlueDartError(f"Blue Dart pincode request failed with HTTP {resp.status_code}. See server logs for Blue Dart's reply.")
+            reason = _bluedart_sanitize(_bluedart_error_text(body, resp.text), _bluedart_secrets(cfg, token), limit=300)
+            # A pincode-specific answer ("invalid pincode") in a 400 is still a real "not available" result.
+            if isinstance(body, dict) and body and re.search(r"pin\s*code|pincode", reason, re.I) and re.search(r"invalid|not|unservic", reason, re.I) and not re.search(r"licen|login|api_?type|profile", reason, re.I):
+                return _bluedart_unavailable(destination, f"Blue Dart response: {reason}")
+            raise BlueDartError(
+                f"Blue Dart rejected the pincode request (HTTP {resp.status_code}, Api_type={cfg['api_type']}): {reason}"
+            )
         if body is None:
             raise BlueDartError("Blue Dart returned a response that could not be read.")
         return _parse_bluedart(destination, body)
     raise BlueDartError("Blue Dart rejected the login token twice.")
+
+
+def _safe_json(resp: httpx.Response) -> Any:
+    try:
+        return resp.json()
+    except ValueError:
+        return None
 
 
 async def bluedart_diagnose(pincode: str) -> dict[str, Any]:
@@ -511,6 +563,7 @@ async def bluedart_diagnose(pincode: str) -> dict[str, Any]:
         payload = {"pinCode": pincode, "profile": {"LoginID": cfg["login_id"], "LicenceKey": cfg["licence_key"], "Api_type": cfg["api_type"]}}
         try:
             resp = await _bluedart_call(client, "pincode", "POST", cfg["base"] + "/finder/v1/GetServicesforPincode", secrets + [token],
+                                        log_body=_bluedart_payload_for_log(payload),
                                         content=json.dumps(payload, separators=(",", ":")).encode(),
                                         headers={"Content-Type": "application/json", "Accept": "application/json", "JWTToken": token})
         except BlueDartError as exc:
@@ -520,7 +573,9 @@ async def bluedart_diagnose(pincode: str) -> dict[str, Any]:
             "request": f"POST {cfg['base']}/finder/v1/GetServicesforPincode (headers: Content-Type, JWTToken)",
             "body_sent": {"pinCode": pincode, "profile": {"LoginID": "[redacted]", "LicenceKey": "[redacted]", "Api_type": cfg["api_type"]}},
             "http_status": resp.status_code,
-            "response": _bluedart_sanitize(resp.text, secrets + [token], limit=2000),
+            "content_type": resp.headers.get("content-type", ""),
+            "blue_dart_error": _bluedart_sanitize(_bluedart_error_text(_safe_json(resp), resp.text), secrets + [token], limit=500) if resp.status_code != 200 else None,
+            "response": _bluedart_sanitize(resp.text, secrets + [token], limit=6000),
         }
         if resp.status_code != 200:
             out["failed_stage"] = "pincode"
