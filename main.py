@@ -227,27 +227,130 @@ class BlueDartError(Exception):
     """The Blue Dart check could not be completed (this is NOT a 'not serviceable' answer)."""
 
 
+BLUEDART_PROD_BASE = "https://apigateway.bluedart.com/in/transportation"
+_bd_log = logging.getLogger("bluedart.pincode")
+if not _bd_log.handlers:  # make the diagnostic lines visible in Vercel's function logs
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(levelname)s %(name)s %(message)s"))
+    _bd_log.addHandler(_h)
+    _bd_log.setLevel(logging.INFO)
+    _bd_log.propagate = False
+_ZERO_WIDTH = dict.fromkeys(map(ord, "​‌‍⁠﻿ "), None)
+
+
+def _bluedart_clean(raw: str) -> tuple[str, list[str]]:
+    """Cleans a credential pasted into Vercel and reports problems (never the value itself)."""
+    issues: list[str] = []
+    val = raw or ""
+    if val != val.strip():
+        issues.append("leading/trailing whitespace removed")
+    val = val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'`":
+        issues.append("surrounding quotes removed")
+        val = val[1:-1].strip()
+    cleaned = val.translate(_ZERO_WIDTH)
+    if cleaned != val:
+        issues.append("invisible characters removed")
+        val = cleaned
+    if re.search(r"\s", val):
+        issues.append("contains spaces or line breaks inside the value")
+    if any(ord(c) > 127 for c in val):
+        issues.append("contains non-ASCII characters")
+    return val, issues
+
+
 def _bluedart_env(name: str, *alts: str) -> str:
     for key in (name, *alts):
-        val = (os.getenv(key) or "").strip()
+        val, _ = _bluedart_clean(os.getenv(key) or "")
         if val:
             return val
     return ""
 
 
+def _bluedart_config_report() -> dict[str, Any]:
+    """What is configured, without revealing any credential: presence, length and problems only."""
+    report: dict[str, Any] = {}
+    for label, keys in (
+        ("BLUEDART_CLIENT_ID", ("BLUEDART_CLIENT_ID",)),
+        ("BLUEDART_CLIENT_SECRET", ("BLUEDART_CLIENT_SECRET",)),
+        ("BLUEDART_LOGIN_ID", ("BLUEDART_LOGIN_ID",)),
+        ("BLUEDART_LICENCE_KEY", ("BLUEDART_LICENCE_KEY", "BLUEDART_LICENSE_KEY")),
+    ):
+        raw_key = next((k for k in keys if os.getenv(k)), None)
+        val, issues = _bluedart_clean(os.getenv(raw_key) or "") if raw_key else ("", [])
+        report[label] = {"set": bool(val), "from": raw_key, "length": len(val), "issues": issues}
+    api_type = _bluedart_env("BLUEDART_API_TYPE")
+    report["Api_type"] = {"value": api_type or "S", "source": "BLUEDART_API_TYPE" if api_type else "default (Blue Dart docs: S = Shipping API)"}
+    base = _bluedart_env("BLUEDART_BASE_URL")
+    report["base_url"] = {"value": base or BLUEDART_PROD_BASE, "source": "BLUEDART_BASE_URL" if base else "default (production)"}
+    return report
+
+
 def _bluedart_config() -> dict[str, str]:
     cfg = {
-        "base": (_bluedart_env("BLUEDART_BASE_URL") or "https://apigateway.bluedart.com/in/transportation").rstrip("/"),
+        "base": (_bluedart_env("BLUEDART_BASE_URL") or BLUEDART_PROD_BASE).rstrip("/"),
         "client_id": _bluedart_env("BLUEDART_CLIENT_ID"),
         "client_secret": _bluedart_env("BLUEDART_CLIENT_SECRET"),
         "login_id": _bluedart_env("BLUEDART_LOGIN_ID"),
         "licence_key": _bluedart_env("BLUEDART_LICENCE_KEY", "BLUEDART_LICENSE_KEY"),
-        "api_type": _bluedart_env("BLUEDART_API_TYPE") or "S",
+        "api_type": (_bluedart_env("BLUEDART_API_TYPE") or "S").upper(),
     }
     missing = [k for k in ("client_id", "client_secret", "login_id", "licence_key") if not cfg[k]]
     if missing:
         raise BlueDartError("Blue Dart API is not configured on the server (missing " + ", ".join("BLUEDART_" + m.upper() for m in missing) + ").")
+    bad = [k for k in ("client_id", "client_secret", "login_id", "licence_key") if any(ord(c) > 127 or c.isspace() for c in cfg[k])]
+    if bad:
+        raise BlueDartError("Blue Dart credentials contain spaces or invalid characters (" + ", ".join("BLUEDART_" + k.upper() for k in bad) + "). Re-enter them in Vercel.")
+    # The base must be the gateway root, e.g. https://apigateway.bluedart.com/in/transportation
+    if not re.fullmatch(r"https://apigateway(-sandbox)?\.bluedart\.com/in/transportation", cfg["base"]):
+        raise BlueDartError("BLUEDART_BASE_URL is not a Blue Dart gateway address. Remove it to use production, or set it to https://apigateway.bluedart.com/in/transportation.")
+    if cfg["api_type"] not in ("S", "T"):
+        raise BlueDartError("BLUEDART_API_TYPE must be S or T.")
     return cfg
+
+
+def _bluedart_secrets(cfg: dict[str, str], token: str = "") -> list[str]:
+    return [v for v in (cfg.get("client_id"), cfg.get("client_secret"), cfg.get("login_id"), cfg.get("licence_key"), token) if v]
+
+
+def _bluedart_sanitize(text: str, secrets: list[str], limit: int = 800) -> str:
+    out = text or ""
+    for s in sorted(secrets, key=len, reverse=True):
+        out = out.replace(s, "[redacted]")
+    out = re.sub(r"eyJ[\w-]+\.[\w-]+\.[\w-]*", "[jwt-redacted]", out)  # any JWT
+    out = re.sub(r'(?i)("?(?:jwttoken|token|licencekey|licensekey|clientsecret|clientid|loginid|password)"?\s*[:=]\s*)"[^"]*"', r'\1"[redacted]"', out)
+    out = re.sub(r"\s+", " ", out).strip()
+    return out[:limit] + ("…" if len(out) > limit else "")
+
+
+async def _bluedart_call(client: httpx.AsyncClient, stage: str, method: str, url: str, secrets: list[str], **kw: Any) -> httpx.Response:
+    """One Blue Dart request with a safe diagnostic log line (no credentials, tokens or keys)."""
+    started = time.perf_counter()
+    try:
+        resp = await client.request(method, url, timeout=BLUEDART_TIMEOUT, **kw)
+    except httpx.TimeoutException:
+        _bd_log.warning("BlueDart stage=%s %s %s -> TIMEOUT after %.0f ms", stage, method, url, (time.perf_counter() - started) * 1000)
+        raise BlueDartError(f"Blue Dart did not respond in time ({stage}). Please try again.")
+    except httpx.HTTPError as exc:
+        _bd_log.warning("BlueDart stage=%s %s %s -> NETWORK ERROR %s after %.0f ms", stage, method, url, exc.__class__.__name__, (time.perf_counter() - started) * 1000)
+        raise BlueDartError(f"Could not reach Blue Dart ({stage}: {exc.__class__.__name__}).")
+    ms = (time.perf_counter() - started) * 1000
+    level = logging.INFO if resp.status_code == 200 else logging.WARNING
+    _bd_log.log(level, "BlueDart stage=%s %s %s -> HTTP %s in %.0f ms | body: %s",
+                stage, method, url, resp.status_code, ms, _bluedart_sanitize(resp.text, secrets))
+    return resp
+
+
+def _bluedart_extract_token(resp: httpx.Response) -> str:
+    try:
+        body = resp.json()
+    except ValueError:
+        body = resp.text
+    if isinstance(body, dict):
+        token = next((v for k, v in body.items() if isinstance(k, str) and k.lower() == "jwttoken"), "")
+    else:
+        token = str(body or "")
+    return str(token or "").strip().strip('"').strip()
 
 
 def _jwt_expiry(token: str) -> float:
@@ -263,26 +366,16 @@ async def _bluedart_jwt(client: httpx.AsyncClient, cfg: dict[str, str], force: b
     async with _bluedart_token_lock:
         if not force and _bluedart_token["value"] and time.time() < _bluedart_token["exp"] - 60:
             return _bluedart_token["value"]
-        try:
-            resp = await client.get(
-                cfg["base"] + "/token/v1/login",
-                headers={"ClientID": cfg["client_id"], "clientSecret": cfg["client_secret"], "Accept": "application/json"},
-                timeout=BLUEDART_TIMEOUT,
-            )
-        except httpx.TimeoutException:
-            raise BlueDartError("Blue Dart login timed out. Please try again.")
-        except httpx.HTTPError as exc:
-            raise BlueDartError(f"Could not reach Blue Dart ({exc.__class__.__name__}).")
+        resp = await _bluedart_call(
+            client, "token", "GET", cfg["base"] + "/token/v1/login", _bluedart_secrets(cfg),
+            headers={"ClientID": cfg["client_id"], "clientSecret": cfg["client_secret"], "Accept": "application/json"},
+        )
         if resp.status_code != 200:
-            logging.warning("Blue Dart token HTTP %s: %s", resp.status_code, resp.text[:300])
-            raise BlueDartError(f"Blue Dart login failed (HTTP {resp.status_code}). Check BLUEDART_CLIENT_ID and BLUEDART_CLIENT_SECRET.")
-        try:
-            body = resp.json()
-        except ValueError:
-            body = resp.text
-        token = body.get("JWTToken") if isinstance(body, dict) else str(body or "").strip().strip('"')
-        if not token:
-            raise BlueDartError("Blue Dart login did not return a token.")
+            raise BlueDartError(f"Blue Dart login (token) failed with HTTP {resp.status_code}. See server logs for Blue Dart's reply; check BLUEDART_CLIENT_ID and BLUEDART_CLIENT_SECRET.")
+        token = _bluedart_extract_token(resp)
+        if not token or token.count(".") != 2:
+            _bd_log.warning("BlueDart stage=token: HTTP 200 but no valid JWTToken in reply")
+            raise BlueDartError("Blue Dart login returned HTTP 200 but no valid JWTToken.")
         _bluedart_token.update(value=token, exp=_jwt_expiry(token) or time.time() + 20 * 60)
         return token
 
@@ -353,40 +446,91 @@ async def bluedart_pincode_services(destination: str, client: httpx.AsyncClient)
     cfg = _bluedart_config()
     payload = {
         "pinCode": destination,
-        "profile": {"Api_type": cfg["api_type"], "LicenceKey": cfg["licence_key"], "LoginID": cfg["login_id"]},
+        "profile": {"LoginID": cfg["login_id"], "LicenceKey": cfg["licence_key"], "Api_type": cfg["api_type"]},
     }
     for attempt in (1, 2):
-        token = await _bluedart_jwt(client, cfg, force=attempt == 2)
-        try:
-            resp = await client.post(
-                cfg["base"] + "/finder/v1/GetServicesforPincode",
-                json=payload,
-                headers={"JWTToken": token, "Content-Type": "application/json", "Accept": "application/json"},
-                timeout=BLUEDART_TIMEOUT,
-            )
-        except httpx.TimeoutException:
-            raise BlueDartError("Blue Dart did not respond in time. Please try again.")
-        except httpx.HTTPError as exc:
-            raise BlueDartError(f"Could not reach Blue Dart ({exc.__class__.__name__}).")
-        if resp.status_code in (401, 403) and attempt == 1:
-            continue  # token expired or revoked: get a fresh one and retry once
+        token = await _bluedart_jwt(client, cfg, force=attempt == 2)  # pincode call only after a valid token
+        resp = await _bluedart_call(
+            client, "pincode", "POST", cfg["base"] + "/finder/v1/GetServicesforPincode", _bluedart_secrets(cfg, token),
+            content=json.dumps(payload, separators=(",", ":")).encode(),
+            headers={"Content-Type": "application/json", "Accept": "application/json", "JWTToken": token},
+        )
         try:
             body = resp.json()
         except ValueError:
             body = None
+        token_problem = resp.status_code in (401, 403) or (
+            resp.status_code == 400 and re.search(r"jwt|token|unauthori", resp.text or "", re.I)
+        )
+        if token_problem and attempt == 1:
+            _bd_log.warning("BlueDart stage=pincode: token rejected (HTTP %s), fetching a new token and retrying once", resp.status_code)
+            continue
         if resp.status_code != 200:
-            logging.warning("Blue Dart finder HTTP %s for %s: %s", resp.status_code, destination, resp.text[:300])
             # Blue Dart sometimes answers a pincode-level error with a non-200 status and a JSON body.
             if isinstance(body, dict) and body:
                 try:
                     return _parse_bluedart(destination, body)
                 except BlueDartError:
                     pass
-            raise BlueDartError(f"Blue Dart service error (HTTP {resp.status_code}).")
+            raise BlueDartError(f"Blue Dart pincode request failed with HTTP {resp.status_code}. See server logs for Blue Dart's reply.")
         if body is None:
             raise BlueDartError("Blue Dart returned a response that could not be read.")
         return _parse_bluedart(destination, body)
-    raise BlueDartError("Blue Dart rejected the login token.")
+    raise BlueDartError("Blue Dart rejected the login token twice.")
+
+
+async def bluedart_diagnose(pincode: str) -> dict[str, Any]:
+    """Step-by-step production check: configuration, then token, then (only with a valid token) pincode."""
+    out: dict[str, Any] = {"config": _bluedart_config_report(), "token": None, "pincode": None, "failed_stage": None}
+    try:
+        cfg = _bluedart_config()
+    except BlueDartError as exc:
+        out.update(failed_stage="config", error=str(exc))
+        return out
+    secrets = _bluedart_secrets(cfg)
+    async with httpx.AsyncClient(follow_redirects=False) as client:
+        try:
+            resp = await _bluedart_call(client, "token", "GET", cfg["base"] + "/token/v1/login", secrets,
+                                        headers={"ClientID": cfg["client_id"], "clientSecret": cfg["client_secret"], "Accept": "application/json"})
+        except BlueDartError as exc:
+            out.update(failed_stage="token", error=str(exc))
+            return out
+        token = _bluedart_extract_token(resp) if resp.status_code == 200 else ""
+        valid = bool(token) and token.count(".") == 2
+        exp = _jwt_expiry(token) if valid else 0
+        out["token"] = {
+            "request": f"GET {cfg['base']}/token/v1/login (headers: ClientID, clientSecret)",
+            "http_status": resp.status_code,
+            "jwt_received": valid,
+            "jwt_expires_in_min": round((exp - time.time()) / 60) if exp else None,
+            "response": _bluedart_sanitize(resp.text, secrets + ([token] if token else [])),
+        }
+        if not valid:
+            out["failed_stage"] = "token"
+            return out
+        payload = {"pinCode": pincode, "profile": {"LoginID": cfg["login_id"], "LicenceKey": cfg["licence_key"], "Api_type": cfg["api_type"]}}
+        try:
+            resp = await _bluedart_call(client, "pincode", "POST", cfg["base"] + "/finder/v1/GetServicesforPincode", secrets + [token],
+                                        content=json.dumps(payload, separators=(",", ":")).encode(),
+                                        headers={"Content-Type": "application/json", "Accept": "application/json", "JWTToken": token})
+        except BlueDartError as exc:
+            out.update(failed_stage="pincode", error=str(exc))
+            return out
+        out["pincode"] = {
+            "request": f"POST {cfg['base']}/finder/v1/GetServicesforPincode (headers: Content-Type, JWTToken)",
+            "body_sent": {"pinCode": pincode, "profile": {"LoginID": "[redacted]", "LicenceKey": "[redacted]", "Api_type": cfg["api_type"]}},
+            "http_status": resp.status_code,
+            "response": _bluedart_sanitize(resp.text, secrets + [token], limit=2000),
+        }
+        if resp.status_code != 200:
+            out["failed_stage"] = "pincode"
+        else:
+            try:
+                parsed = _parse_bluedart(pincode, resp.json())
+                out["result"] = {k: parsed.get(k) for k in ("serviceable", "message", "service_centre", "service_types", "detail")}
+            except (BlueDartError, ValueError) as exc:
+                out.update(failed_stage="parse", error=str(exc))
+    return out
 
 
 async def check_bluedart(destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
@@ -728,6 +872,18 @@ async def bluedart_serviceability(pincode: str = ""):
             return Response(json.dumps({"ok": False, "pincode": pin, "error": str(exc)}), status_code=502, media_type="application/json")
     return {"ok": True, "pincode": pin, **data}
 
+
+@app.get("/api/bluedart/diagnose")
+async def bluedart_diagnose_route(request: Request, pincode: str = "516360"):
+    """Production diagnostics for the Blue Dart pincode API. Off unless BLUEDART_DIAG_KEY is set in Vercel.
+    Call with header  X-Diag-Key: <your BLUEDART_DIAG_KEY>. Never returns credentials or tokens."""
+    expected = _bluedart_env("BLUEDART_DIAG_KEY")
+    if not expected or request.headers.get("x-diag-key", "") != expected:
+        return Response(json.dumps({"detail": "Not Found"}), status_code=404, media_type="application/json")
+    pin = (pincode or "").strip()
+    if not re.fullmatch(r"\d{6}", pin):
+        return Response(json.dumps({"error": "Enter a valid 6-digit pincode."}), status_code=400, media_type="application/json")
+    return Response(json.dumps(await bluedart_diagnose(pin), indent=2), media_type="application/json", headers={"Cache-Control": "no-store"})
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
