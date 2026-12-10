@@ -5,10 +5,13 @@ import logging
 import os
 import re
 import time
+import xml.etree.ElementTree as ET
+from collections import defaultdict, deque
+from datetime import datetime
 from typing import Any, Callable, Awaitable
 import httpx
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, Response
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="Ramadevi Food Products · Pin code Service Checker")
@@ -973,6 +976,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
   .types { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:.35rem; margin-top:.55rem; } .types span { font-size:.78rem; padding:.18rem .55rem; border-radius:1rem; background:#fff; border:1px solid #d3e8db; color:#3b7d58; }
   .api-note { grid-column:1/-1; margin-top:.5rem; font-size:.82rem; color:var(--slate); } .api-note.bad { color:#9a6a1f; }
   .err-chip { color:#9a6a1f; background:#fbf0dc; }
+  a.tab { color:rgba(255,255,255,.75); text-decoration:none; } a.tab:hover { color:#fff; }
   @media (max-width:1359px) { .brand i,.brand span { display:none; } .cards { grid-template-columns:repeat(2,minmax(0,1fr)); } .multi,.single { grid-template-columns:20.5rem minmax(0,1fr); } .s-tiles { grid-template-columns:repeat(3,minmax(0,1fr)); } .m-pin .p-head p { white-space:normal; } .landing { grid-template-columns:21.5rem minmax(0,1fr); } .legend { grid-template-columns:1fr 1fr; } }
   @media (max-width:1023px) {
     html { font-size:14.5px; }
@@ -1028,6 +1032,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     <nav class="nav" aria-label="Main navigation">
       <div><button id="nav-pin" type="button" class="tab on" onclick="showPinChecker()"><svg class="i solid pin" style="width:1.2rem"><use href="#pin"/></svg>PIN Checker</button></div>
       <div><button id="nav-other" type="button" class="tab" onclick="showOtherServices()"><svg class="i"><use href="#grid"/></svg>Other Services</button></div>
+      <div><a class="tab" href="/track"><svg class="i" viewBox="0 0 24 24"><path d="M3 7h11v9H3zM14 10h4l3 3v3h-7"/><circle cx="7" cy="17.5" r="1.8"/><circle cx="17.5" cy="17.5" r="1.8"/></svg>Track Shipment</a></div>
     </nav>
     <div class="carriers" data-drop><button type="button" class="pill" aria-expanded="false" aria-label="Configured: 6 Carriers Live" onclick="toggleMenu(this)">Configured: 6 Carriers Live<svg class="i chev"><use href="#down"/></svg></button><div class="menu" id="carriers-list" hidden></div></div>
   </div>
@@ -1427,3 +1432,714 @@ RDP_LOGO_B64 = (
 )
 
 PAGE = PAGE_TEMPLATE.replace("__MARK__", RDP_MARK).replace("__LOGOS__", json.dumps(COURIER_LOGOS))
+
+
+# ===========================================================================
+# BLUE DART AWB SHIPMENT TRACKING  (separate feature: /track page + /api/bluedart/track)
+# Rama Devi Foods - Blue Dart AWB shipment tracking.
+# 
+# A separate feature from the PIN Code Service Checker. It adds two routes to the
+# existing FastAPI app and does not change any existing route:
+# 
+#     GET /track                     "Track Your Shipment" page
+#     GET /api/bluedart/track?awb=   JSON tracking result (all Blue Dart calls happen here, server-side)
+# 
+# Blue Dart offers the same tracking query (handler=tnt, action=custawbquery) on two services:
+# 
+#   * DHL developer API gateway  https://apigateway.bluedart.com/in/transportation/tracking/v1
+#       needs a JWT token from /token/v1/login (BLUEDART_CLIENT_ID + BLUEDART_CLIENT_SECRET)
+#       plus your Login ID and tracking Licence Key.
+#   * Legacy NetConnect          https://api.bluedart.com/servlet/RoutingServlet
+#       needs only your Login ID and tracking Licence Key.
+# 
+# Environment variables (never prefix these with NEXT_PUBLIC or expose them to the browser):
+#     BLUEDART_LOGIN_ID               Blue Dart Login ID                              (required)
+#     BLUEDART_TRACKING_LICENSE_KEY   Tracking API Licence Key                        (required)
+#     BLUEDART_CLIENT_ID              DHL developer portal Consumer Key   (gateway only)
+#     BLUEDART_CLIENT_SECRET          DHL developer portal Consumer Secret (gateway only)
+#     BLUEDART_TRACKING_MODE          optional: "gateway" or "legacy" (default: gateway when the
+#                                     client ID and secret are set, otherwise legacy)
+# ===========================================================================
+log = logging.getLogger("bluedart.tracking")
+
+GATEWAY_BASE = "https://apigateway.bluedart.com/in/transportation"
+LEGACY_URL = "https://api.bluedart.com/servlet/RoutingServlet"
+TIMEOUT = httpx.Timeout(20.0, connect=8.0)
+MAX_BODY = 2_000_000  # bytes; tracking replies are small
+AWB_RE = re.compile(r"^\d{8,14}$")
+RATE_LIMIT = (10, 60.0)  # 10 tracking requests per minute per visitor
+
+_token: dict[str, Any] = {"value": "", "exp": 0.0}
+_token_lock = asyncio.Lock()
+_hits: dict[str, deque] = defaultdict(deque)
+
+
+class TrackingError(Exception):
+    """A tracking request that could not be completed. kind is sent to the browser."""
+
+    def __init__(self, kind: str, message: str, http_status: int):
+        super().__init__(message)
+        self.kind, self.message, self.http_status = kind, message, http_status
+
+
+# ---------------------------------------------------------------------------
+# Configuration and authentication
+# ---------------------------------------------------------------------------
+def _env(*names: str) -> str:
+    for n in names:
+        v = (os.getenv(n) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def _config() -> dict[str, str]:
+    cfg = {
+        "login_id": _env("BLUEDART_LOGIN_ID"),
+        "licence_key": _env("BLUEDART_TRACKING_LICENSE_KEY", "BLUEDART_TRACKING_LICENCE_KEY"),
+        "client_id": _env("BLUEDART_CLIENT_ID"),
+        "client_secret": _env("BLUEDART_CLIENT_SECRET"),
+        "base": (_env("BLUEDART_BASE_URL") or GATEWAY_BASE).rstrip("/"),
+        "mode": _env("BLUEDART_TRACKING_MODE").lower(),
+    }
+    missing = [n for n, k in (("BLUEDART_LOGIN_ID", "login_id"), ("BLUEDART_TRACKING_LICENSE_KEY", "licence_key")) if not cfg[k]]
+    if cfg["mode"] not in ("gateway", "legacy"):
+        cfg["mode"] = "gateway" if cfg["client_id"] and cfg["client_secret"] else "legacy"
+    if cfg["mode"] == "gateway":
+        missing += [n for n, k in (("BLUEDART_CLIENT_ID", "client_id"), ("BLUEDART_CLIENT_SECRET", "client_secret")) if not cfg[k]]
+    if missing:
+        raise TrackingError("config", "Shipment tracking is not set up yet. Missing server setting: " + ", ".join(missing) + ".", 503)
+    return cfg
+
+
+def _redact(text: str, cfg: dict[str, str]) -> str:
+    for k in ("licence_key", "client_secret", "client_id", "login_id"):
+        if cfg.get(k):
+            text = text.replace(cfg[k], "***")
+    return re.sub(r"(lickey|loginid|JWTToken|clientSecret)=([^&\s]+)", r"\1=***", text, flags=re.I)
+
+
+def _jwt_exp(token: str) -> float:
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        return float(json.loads(base64.urlsafe_b64decode(part)).get("exp") or 0)
+    except Exception:
+        return 0.0
+
+
+async def _gateway_token(client: httpx.AsyncClient, cfg: dict[str, str], force: bool) -> str:
+    async with _token_lock:
+        if not force and _token["value"] and time.time() < _token["exp"] - 60:
+            return _token["value"]
+        try:
+            r = await client.get(
+                cfg["base"] + "/token/v1/login",
+                headers={"ClientID": cfg["client_id"], "clientSecret": cfg["client_secret"], "Accept": "application/json"},
+                timeout=TIMEOUT,
+            )
+        except httpx.TimeoutException:
+            raise TrackingError("timeout", "Blue Dart took too long to respond. Please try again.", 504)
+        except httpx.HTTPError as exc:
+            log.warning("Blue Dart token request failed: %s", exc.__class__.__name__)
+            raise TrackingError("unavailable", "Blue Dart's tracking service could not be reached. Please try again shortly.", 503)
+        if r.status_code in (401, 403):
+            raise TrackingError("auth", "Blue Dart rejected the API login. Please check the Client ID and Client Secret.", 502)
+        if r.status_code != 200:
+            log.warning("Blue Dart token HTTP %s", r.status_code)
+            raise TrackingError("unavailable", f"Blue Dart's login service returned an error (HTTP {r.status_code}).", 503)
+        try:
+            body = r.json()
+        except ValueError:
+            body = r.text
+        tok = body.get("JWTToken") if isinstance(body, dict) else str(body or "").strip().strip('"')
+        if not tok:
+            raise TrackingError("auth", "Blue Dart's login did not return an access token.", 502)
+        _token.update(value=tok, exp=_jwt_exp(tok) or time.time() + 20 * 60)
+        return tok
+
+
+# ---------------------------------------------------------------------------
+# Calling Blue Dart
+# ---------------------------------------------------------------------------
+async def _fetch(awb: str, client: httpx.AsyncClient, cfg: dict[str, str]) -> str:
+    params = {
+        "handler": "tnt",
+        "action": "custawbquery",
+        "loginid": cfg["login_id"],
+        "awb": "awb",
+        "numbers": awb,
+        "format": "xml",
+        "lickey": cfg["licence_key"],
+        "verno": "1" if cfg["mode"] == "gateway" else "1.3",
+        "scan": "1",
+    }
+    for attempt in (1, 2):
+        headers = {"Accept": "application/xml, text/xml, application/json, */*"}
+        url = LEGACY_URL
+        if cfg["mode"] == "gateway":
+            headers["JWTToken"] = await _gateway_token(client, cfg, force=attempt == 2)
+            url = cfg["base"] + "/tracking/v1"
+        try:
+            r = await client.get(url, params=params, headers=headers, timeout=TIMEOUT)
+        except httpx.TimeoutException:
+            raise TrackingError("timeout", "Blue Dart took too long to respond. Please try again.", 504)
+        except httpx.HTTPError as exc:
+            log.warning("Blue Dart tracking request failed: %s", exc.__class__.__name__)
+            raise TrackingError("unavailable", "Blue Dart's tracking service could not be reached. Please try again shortly.", 503)
+        if r.status_code in (401, 403):
+            if cfg["mode"] == "gateway" and attempt == 1:
+                continue  # expired or revoked token: get a new one once
+            raise TrackingError("auth", "Blue Dart rejected the tracking credentials. Please check the Login ID and Licence Key.", 502)
+        if r.status_code >= 500:
+            log.warning("Blue Dart tracking HTTP %s", r.status_code)
+            raise TrackingError("unavailable", f"Blue Dart's tracking service is unavailable right now (HTTP {r.status_code}).", 503)
+        if r.status_code != 200:
+            log.warning("Blue Dart tracking HTTP %s: %s", r.status_code, _redact(r.text[:200], cfg))
+            raise TrackingError("unavailable", f"Blue Dart could not process the request (HTTP {r.status_code}).", 502)
+        if len(r.content) > MAX_BODY:
+            raise TrackingError("unavailable", "Blue Dart returned an unexpectedly large response.", 502)
+        return r.text
+    raise TrackingError("auth", "Blue Dart rejected the API login token.", 502)
+
+
+# ---------------------------------------------------------------------------
+# Parsing the actual reply
+# ---------------------------------------------------------------------------
+def _xml_to_obj(el: ET.Element) -> Any:
+    out: dict[str, Any] = dict(el.attrib)
+    for child in el:
+        tag = child.tag.split("}")[-1]
+        val = _xml_to_obj(child)
+        if tag in out:
+            out[tag] = out[tag] if isinstance(out[tag], list) else [out[tag]]
+            out[tag].append(val)
+        else:
+            out[tag] = val
+    text = (el.text or "").strip()
+    if not out:
+        return text
+    if text:
+        out["_text"] = text
+    return out
+
+
+def _load(body: str) -> Any:
+    s = body.strip().lstrip("﻿")
+    if s.startswith(("{", "[")):
+        try:
+            return json.loads(s)
+        except ValueError:
+            pass
+    if "<!DOCTYPE" in s[:500].upper() and "<HTML" in s[:2000].upper():
+        return {"_html": s}
+    if s.startswith("<"):
+        if "<!ENTITY" in s.upper():
+            raise TrackingError("unavailable", "Blue Dart returned a response that could not be read.", 502)
+        try:
+            root = ET.fromstring(s)
+        except ET.ParseError:
+            raise TrackingError("unavailable", "Blue Dart returned a response that could not be read.", 502)
+        return {root.tag.split("}")[-1]: _xml_to_obj(root)}
+    return {"_text": s}
+
+
+def _find(obj: Any, key: str) -> list[Any]:
+    """All values stored under `key` anywhere in the reply (case-insensitive)."""
+    found: list[Any] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and k.lower() == key.lower():
+                found.extend(v if isinstance(v, list) else [v])
+            else:
+                found.extend(_find(v, key))
+    elif isinstance(obj, list):
+        for v in obj:
+            found.extend(_find(v, key))
+    return found
+
+
+def _s(d: Any, *keys: str) -> str:
+    if not isinstance(d, dict):
+        return ""
+    low = {k.lower(): v for k, v in d.items() if isinstance(k, str)}
+    for k in keys:
+        v = low.get(k.lower())
+        if isinstance(v, dict):
+            v = v.get("_text", "")
+        if v not in (None, "", [], {}):
+            return str(v).strip()
+    return ""
+
+
+DATE_FORMATS = ("%d-%m-%Y", "%d %B %Y", "%d-%b-%Y", "%d %b %Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%B-%Y", "%d %b, %Y")
+
+
+def _when(date: str, clock: str = "") -> datetime | None:
+    date = (date or "").strip()
+    if not date:
+        return None
+    d = None
+    for f in DATE_FORMATS:
+        try:
+            d = datetime.strptime(date, f)
+            break
+        except ValueError:
+            continue
+    if d is None:
+        return None
+    m = re.fullmatch(r"(\d{1,2}):?(\d{2})(?::\d{2})?", (clock or "").strip())
+    if m and int(m.group(1)) < 24 and int(m.group(2)) < 60:
+        d = d.replace(hour=int(m.group(1)), minute=int(m.group(2)))
+    return d
+
+
+def _pretty(date: str, clock: str = "") -> str:
+    d = _when(date, clock)
+    if d is None:
+        return " ".join(x for x in (date, clock) if x).strip()
+    has_time = bool(re.fullmatch(r"\d{1,2}:?\d{2}(?::\d{2})?", (clock or "").strip()))
+    return d.strftime("%d %b %Y, %I:%M %p" if has_time else "%d %b %Y")
+
+
+# Timeline stages (in order) and exception states.
+STAGES = ["booked", "picked_up", "in_transit", "at_destination", "out_for_delivery", "delivered"]
+STAGE_LABELS = {
+    "booked": "Shipment Booked",
+    "picked_up": "Picked Up",
+    "in_transit": "In Transit",
+    "at_destination": "Reached Destination Hub",
+    "out_for_delivery": "Out for Delivery",
+    "delivered": "Delivered",
+    "attempted": "Delivery Attempted",
+    "exception": "Delivery Exception",
+    "on_hold": "Shipment On Hold",
+    "returned": "Returned to Origin",
+}
+EXCEPTIONS = {"attempted", "exception", "on_hold", "returned"}
+
+
+def _classify(text: str, scan_type: str = "", at_destination: str = "") -> str:
+    """Maps one Blue Dart status/scan to a stage, from its own code and wording."""
+    t = (text or "").upper()
+    st = (scan_type or "").upper()
+    if st == "RT" or re.search(r"\bRTO\b|RETURN(ED)? TO (ORIGIN|SHIPPER)|RETURNED", t):
+        return "returned"
+    if st == "DL" or (re.search(r"\bDELIVERED\b", t) and not re.search(r"UNDELIVERED|NOT DELIVERED|NON[- ]DELIVER", t)):
+        return "delivered"
+    if st == "UD" or re.search(r"UNDELIVERED|NOT DELIVERED|ATTEMPT|PREMISES CLOSED|CONSIGNEE (NOT|UNAVAILABLE|REFUSED|SHIFTED|ADDRESS)|REFUSED|DOOR LOCKED|INCOMPLETE ADDRESS", t):
+        return "attempted"
+    if re.search(r"\bON HOLD\b|\bHELD\b|\bHOLD\b", t):
+        return "on_hold"
+    if re.search(r"EXCEPTION|DAMAGE|MISROUTE|LOST|SHORTAGE|CUSTOMS|DELAY", t):
+        return "exception"
+    if re.search(r"OUT FOR DELIVERY|DISPATCHED FOR DELIVERY|WITH DELIVERY (STAFF|AGENT|COURIER)", t):
+        return "out_for_delivery"
+    if (at_destination or "").upper() == "Y" or re.search(r"ARRIVED AT DESTINATION|REACHED DESTINATION|AT DESTINATION", t):
+        return "at_destination"
+    if st == "PU" or re.search(r"PICKED UP|PICK ?UP DONE|PICKUP COMPLETED|SHIPMENT PICKED", t):
+        return "picked_up"
+    if re.search(r"BOOKED|MANIFEST|DATA RECEIVED|SOFT DATA|ORDER (CREATED|PLACED)", t):
+        return "booked"
+    return "in_transit"
+
+
+def _not_found_text(text: str) -> bool:
+    return bool(re.search(r"NO INFORMATION|NOT FOUND|NO RECORD|INCORRECT (WAYBILL|AWB)|INVALID (WAYBILL|AWB)|DOES NOT EXIST|NO DATA", (text or "").upper()))
+
+
+def _auth_text(text: str) -> bool:
+    return bool(re.search(r"LICEN[CS]E|LOGIN ?ID|INVALID USER|UNAUTHORI[SZ]ED|NOT AUTHORI[SZ]ED|ACCESS DENIED|AUTHENTICATION", (text or "").upper()))
+
+
+def parse_tracking(awb: str, body: str) -> dict[str, Any]:
+    data = _load(body)
+    if "_html" in data:
+        raise TrackingError("unavailable", "Blue Dart returned a web page instead of tracking data.", 502)
+
+    shipments = [s for s in _find(data, "Shipment") if isinstance(s, dict)]
+    shipment = next((s for s in shipments if _s(s, "WaybillNo", "AWBNo", "Waybill") == awb), shipments[0] if shipments else None)
+
+    if shipment is None:
+        errors = " ".join(str(e if not isinstance(e, dict) else e.get("_text", json.dumps(e))) for e in _find(data, "Error") + _find(data, "ErrorMessage") + _find(data, "Message"))
+        errors = errors or str(data.get("_text", "")) if isinstance(data, dict) else errors
+        if _auth_text(errors):
+            raise TrackingError("auth", "Blue Dart rejected the tracking credentials. Please check the Login ID and tracking Licence Key.", 502)
+        if _not_found_text(errors) or not errors:
+            raise TrackingError("not_found", f"No Blue Dart shipment was found for AWB {awb}. Please check the number and try again.", 404)
+        log.warning("Blue Dart tracking: unrecognised reply for AWB ending %s", awb[-4:])
+        raise TrackingError("unavailable", "Blue Dart returned a reply that could not be understood.", 502)
+
+    status = _s(shipment, "Status")
+    status_type = _s(shipment, "StatusType")
+    if status_type.upper() == "NF" or (_not_found_text(status) and not _find(shipment, "ScanDetail")):
+        raise TrackingError("not_found", f"No Blue Dart shipment was found for AWB {awb}. Please check the number and try again.", 404)
+    if _auth_text(status) and not _find(shipment, "ScanDetail"):
+        raise TrackingError("auth", "Blue Dart rejected the tracking credentials. Please check the Login ID and tracking Licence Key.", 502)
+
+    scans = []
+    for i, sc in enumerate(x for x in _find(shipment, "ScanDetail") if isinstance(x, dict)):
+        desc = _s(sc, "Scan", "ScanDescription", "Description")
+        date, clock = _s(sc, "ScanDate", "Date"), _s(sc, "ScanTime", "Time")
+        stype = _s(sc, "ScanType")
+        stage = _classify(desc, stype, _s(sc, "ReachedDestinationLocation"))
+        scans.append({
+            "description": desc or "Scan recorded",
+            "date": date,
+            "time": clock,
+            "when": _pretty(date, clock),
+            "location": _s(sc, "ScannedLocation", "ScannedLocationCity", "Location"),
+            "code": _s(sc, "ScanCode"),
+            "type": stype,
+            "comments": _s(sc, "Comments", "Remarks"),
+            "stage": stage,
+            "_ts": _when(date, clock),
+            "_i": i,
+        })
+    # Newest first. Scans whose date cannot be read keep Blue Dart's own order.
+    if scans and all(s["_ts"] for s in scans):
+        scans.sort(key=lambda s: (s["_ts"], -s["_i"]), reverse=True)
+
+    if not status and not scans:
+        raise TrackingError("no_info", f"Blue Dart has AWB {awb} but no tracking updates are available yet. Please check again later.", 404)
+
+    current_stage = _classify(status, status_type) if status else (scans[0]["stage"] if scans else "")
+    if scans and current_stage == "in_transit" and scans[0]["stage"] != "in_transit":
+        current_stage = scans[0]["stage"]
+
+    # Timeline: a stage is marked "done" only when Blue Dart reported it (current status or a scan).
+    reached: dict[str, dict[str, str]] = {}
+    for s in reversed(scans):  # oldest first, so each stage keeps its first scan
+        reached.setdefault(s["stage"], {"when": s["when"], "location": s["location"], "description": s["description"]})
+    if current_stage and current_stage not in reached:
+        reached[current_stage] = {"when": _pretty(_s(shipment, "StatusDate"), _s(shipment, "StatusTime")), "location": "", "description": status}
+    normal_reached = [st for st in STAGES if st in reached]
+    furthest = max((STAGES.index(st) for st in normal_reached), default=-1)
+    timeline = []
+    for idx, st in enumerate(STAGES):
+        info = reached.get(st)
+        timeline.append({
+            "key": st,
+            "label": STAGE_LABELS[st],
+            "state": "done" if info else ("not_reported" if idx < furthest else "pending"),
+            "when": (info or {}).get("when", ""),
+            "location": (info or {}).get("location", ""),
+            "current": st == current_stage,
+        })
+    exceptions = [
+        {"key": st, "label": STAGE_LABELS[st], "when": reached[st]["when"], "location": reached[st]["location"], "description": reached[st]["description"], "current": st == current_stage}
+        for st in ("attempted", "on_hold", "exception", "returned") if st in reached
+    ]
+
+    delivered = current_stage == "delivered"
+    dl_scan = next((s for s in scans if s["stage"] == "delivered"), None)
+    received_by = _s(shipment, "ReceivedBy") or next((str(v) for v in _find(shipment, "ReceivedBy") if isinstance(v, str) and v.strip()), "")
+    remarks = [x for x in (
+        _s(shipment, "Instructions", "Remarks", "DeliveryRemarks"),
+        f"Received by: {received_by}" if received_by else "",
+        scans[0]["comments"] if scans and scans[0]["comments"] else "",
+    ) if x]
+
+    def strip_private(s: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in s.items() if not k.startswith("_")}
+
+    return {
+        "ok": True,
+        "awb": _s(shipment, "WaybillNo") or awb,
+        "status": status or (scans[0]["description"] if scans else ""),
+        "status_code": status_type,
+        "stage": current_stage,
+        "stage_label": STAGE_LABELS.get(current_stage, ""),
+        "is_exception": current_stage in EXCEPTIONS,
+        "status_updated": _pretty(_s(shipment, "StatusDate"), _s(shipment, "StatusTime")),
+        "service": _s(shipment, "Service", "ProductType", "Prodcode"),
+        "reference": _s(shipment, "RefNo"),
+        "booking_date": _pretty(_s(shipment, "BookingDate", "BookedOn", "ManifestDate")),
+        "pickup_date": _pretty(_s(shipment, "PickUpDate", "PickupDate"), _s(shipment, "PickUpTime", "PickupTime")),
+        "origin": _s(shipment, "Origin"),
+        "destination": _s(shipment, "Destination"),
+        "current_location": scans[0]["location"] if scans else "",
+        "expected_delivery": _pretty(_s(shipment, "DynamicExpectedDeliveryDate", "ExpectedDeliveryDate", "ExpectedDelivery")),
+        "actual_delivery": (_pretty(_s(shipment, "StatusDate"), _s(shipment, "StatusTime")) or (dl_scan or {}).get("when", "")) if delivered else "",
+        "received_by": received_by,
+        "remarks": remarks,
+        "weight": _s(shipment, "Weight"),
+        "scans": [strip_private(s) for s in scans],
+        "timeline": timeline,
+        "exceptions": exceptions,
+        "source": "Blue Dart Tracking API",
+        "fetched_at": datetime.now().strftime("%d %b %Y, %I:%M %p"),
+    }
+
+
+async def track_awb(awb: str) -> dict[str, Any]:
+    cfg = _config()
+    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
+        body = await _fetch(awb, client, cfg)
+    return parse_tracking(awb, body)
+
+
+# ---------------------------------------------------------------------------
+# Rate limiting (per visitor IP, per server instance)
+# ---------------------------------------------------------------------------
+def _client_ip(request: Request) -> str:
+    # Vercel sets x-vercel-forwarded-for / x-real-ip itself, so prefer them over the client-supplied chain.
+    for h in ("x-vercel-forwarded-for", "x-real-ip", "x-forwarded-for"):
+        v = (request.headers.get(h) or "").split(",")[0].strip()
+        if v:
+            return v
+    return request.client.host if request.client else "unknown"
+
+
+def _rate_limited(ip: str) -> int:
+    limit, window = RATE_LIMIT
+    now = time.time()
+    q = _hits[ip]
+    while q and now - q[0] > window:
+        q.popleft()
+    if len(q) >= limit:
+        return int(window - (now - q[0])) + 1
+    q.append(now)
+    if len(_hits) > 5000:  # keep memory bounded
+        for k in [k for k, v in _hits.items() if not v or now - v[-1] > window][:2500]:
+            _hits.pop(k, None)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+def register_tracking(app: Any, page_template: str = "", brand_mark: str = "/rdp-logo") -> None:
+    """Adds /track and /api/bluedart/track to the app. Reuses the site's own styles."""
+    style = ""
+    m = re.search(r"<style>(.*?)</style>", page_template or "", re.S)
+    if m:
+        style = m.group(1)
+    sprite = ""
+    m = re.search(r'(<svg width="0" height="0" style="position:absolute" aria-hidden="true">.*?</svg>)', page_template or "", re.S)
+    if m:
+        sprite = m.group(1)
+    page = TRACK_PAGE.replace("/*__SITE_CSS__*/", style).replace("<!--__SPRITE__-->", sprite).replace("__MARK__", brand_mark)
+
+    @app.get("/track", response_class=HTMLResponse)
+    async def track_page():
+        return HTMLResponse(page)
+
+    @app.get("/api/bluedart/track")
+    async def track_api(request: Request, awb: str = ""):
+        clean = re.sub(r"[\s-]", "", awb or "")
+        if not clean:
+            return JSONResponse({"ok": False, "error_type": "validation", "message": "Please enter your Blue Dart AWB number."}, status_code=400)
+        if not AWB_RE.fullmatch(clean):
+            return JSONResponse({"ok": False, "error_type": "validation", "message": "Please enter a valid AWB number using digits only. Blue Dart AWB numbers are usually 11 digits."}, status_code=400)
+        wait = _rate_limited(_client_ip(request))
+        if wait:
+            return JSONResponse({"ok": False, "error_type": "rate_limited", "message": f"Too many tracking requests. Please wait {wait} seconds and try again."}, status_code=429, headers={"Retry-After": str(wait)})
+        try:
+            result = await track_awb(clean)
+        except TrackingError as exc:
+            return JSONResponse({"ok": False, "awb": clean, "error_type": exc.kind, "message": exc.message}, status_code=exc.http_status)
+        except Exception as exc:  # never leak internals or credentials
+            log.exception("Unexpected tracking failure: %s", exc.__class__.__name__)
+            return JSONResponse({"ok": False, "awb": clean, "error_type": "unavailable", "message": "Something went wrong while tracking. Please try again."}, status_code=500)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+# ---------------------------------------------------------------------------
+# "Track Your Shipment" page. Uses the PIN checker's own stylesheet and icons.
+# ---------------------------------------------------------------------------
+TRACK_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Track Your Shipment · Ramadevi Food Products</title>
+<link rel="icon" href="__MARK__" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400..800&display=swap" rel="stylesheet" />
+<style>
+/*__SITE_CSS__*/
+  /* ---------- Track Your Shipment ---------- */
+  a.tab { color:rgba(255,255,255,.75); text-decoration:none; } a.tab.on { color:#fff; }
+  .trk { display:grid; grid-template-columns:23.5rem minmax(0,1fr); gap:1rem; align-items:start; }
+  .trk-form { padding:1.5rem 1.4rem 1.4rem; display:flex; flex-direction:column; }
+  .trk-form .field { height:3.3rem; margin-top:1.2rem; padding:0 .7rem 0 1rem; } .trk-form .field > .i { font-size:1.2rem; width:.9rem; margin-right:.75rem; color:#a65a74; }
+  .trk-form input { font-size:1.12rem; letter-spacing:.04em; }
+  .trk-form .go { height:3.2rem; font-size:1.02rem; gap:.7rem; margin-top:1rem; } .trk-form .go .i { font-size:1.2rem; }
+  .trk-form .go:disabled { opacity:.6; cursor:progress; transform:none; }
+  .trk-note { margin-top:1.2rem; padding:.8rem .9rem; border-radius:.8rem; background:#faf6f7; font-size:.86rem; color:var(--slate); line-height:1.45; display:flex; gap:.6rem; } .trk-note .i { font-size:1rem; margin-top:.1rem; color:#a497a0; }
+  .trk-out { display:grid; gap:1rem; min-width:0; }
+  .trk-empty { padding:3rem 2rem; text-align:center; color:var(--slate); display:flex; flex-direction:column; align-items:center; gap:.7rem; font-size:.95rem; }
+  .trk-empty svg.big { width:7rem; height:auto; opacity:.85; } .trk-empty b { font-size:1.12rem; color:var(--wine); font-weight:600; }
+  .sum { padding:1.2rem 1.3rem; display:flex; flex-wrap:wrap; align-items:center; gap:1rem 1.4rem; }
+  .sum .medal { width:3rem; height:3rem; font-size:1.4rem; color:#fff; } .sum.ok .medal { background:#4f9d72; } .sum.go-on .medal { background:#8a3350; } .sum.alert .medal { background:#c28a2c; } .sum.bad .medal { background:#b0566a; }
+  .sum h2 { font-size:1.3rem; font-weight:600; letter-spacing:-.015em; } .sum p { font-size:.9rem; color:var(--slate); margin-top:.15rem; }
+  .sum .awb { margin-left:auto; text-align:right; font-size:.85rem; color:var(--slate); } .sum .awb b { display:block; font-size:1.15rem; color:var(--wine); letter-spacing:.03em; }
+  .sum.ok { background:#f1f9f4; border-color:#cfe8d8; } .sum.alert { background:#fffaf2; border-color:#f1e0c2; } .sum.bad { background:#fdf6f7; border-color:#f1d9de; }
+  .tl { padding:1.4rem 1.3rem 1.2rem; } .tl h3, .facts h3, .hist h3 { font-size:1rem; font-weight:600; margin-bottom:1rem; display:flex; align-items:center; gap:.5rem; }
+  .steps { list-style:none; margin:0; padding:0; display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); position:relative; }
+  .steps li { position:relative; text-align:center; padding:0 .3rem; font-size:.84rem; color:var(--slate); }
+  .steps li::before { content:''; position:absolute; top:1rem; left:-50%; width:100%; height:3px; background:#efe3e6; z-index:0; } .steps li:first-child::before { display:none; }
+  .steps li.st-done::before, .steps li.st-not_reported::before { background:#4f9d72; }
+  .dot { position:relative; z-index:1; width:2.1rem; height:2.1rem; margin:0 auto .55rem; border-radius:50%; display:grid; place-items:center; background:#fff; border:2px solid #e6d8dc; color:#c9b6bc; font-size:1rem; }
+  .dot .i { stroke-width:2.6; }
+  .st-done .dot { background:#4f9d72; border-color:#4f9d72; color:#fff; } .st-not_reported .dot { background:#e5f3ea; border-color:#9fd0b2; color:#4f9d72; }
+  .cur .dot { box-shadow:0 0 0 .3rem rgba(79,157,114,.18); } .cur.st-pending .dot { border-color:#8a3350; color:#8a3350; box-shadow:0 0 0 .3rem rgba(138,51,80,.12); }
+  .steps b { display:block; font-size:.88rem; font-weight:600; color:var(--wine); line-height:1.25; } .steps .st-pending b { color:#a99aa1; font-weight:500; }
+  .steps small { display:block; margin-top:.2rem; font-size:.78rem; line-height:1.3; } .steps .st-not_reported small { font-style:italic; color:#a497a0; }
+  .exc { margin-top:1.1rem; display:grid; gap:.5rem; } .exc div { display:flex; gap:.7rem; align-items:flex-start; padding:.7rem .9rem; border-radius:.8rem; background:#fdf3e3; color:#8a5d1a; font-size:.88rem; } .exc div.ret, .exc div.exception { background:#fbeef0; color:#a3475b; } .exc .i { font-size:1.1rem; margin-top:.1rem; } .exc b { display:block; font-weight:600; }
+  .facts { padding:1.3rem; } .facts dl { margin:0; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.8rem; } .facts dl div { padding:.75rem .9rem; border-radius:.8rem; background:#fcfafa; border:1px solid #f3ecee; min-width:0; } .facts dt { font-size:.78rem; color:var(--slate); } .facts dd { margin:.2rem 0 0; font-size:.95rem; font-weight:600; overflow-wrap:anywhere; }
+  .remarks { margin-top:.9rem; padding:.75rem .9rem; border-radius:.8rem; background:#faf6f7; font-size:.88rem; color:var(--slate); } .remarks b { color:var(--wine); font-weight:600; margin-right:.3rem; }
+  .hist { padding:1.3rem; } .hist table { width:100%; border-collapse:collapse; font-size:.9rem; } .hist th { text-align:left; font-size:.8rem; font-weight:500; color:var(--slate); padding:.6rem .7rem; background:#fcf8f8; } .hist td { padding:.75rem .7rem; border-top:1px solid #f5eeef; vertical-align:top; } .hist td:first-child { white-space:nowrap; color:var(--slate); } .hist td b { font-weight:600; } .hist td small { display:block; color:var(--slate); font-size:.8rem; margin-top:.15rem; }
+  .tag { display:inline-block; margin-left:.35rem; font-size:.72rem; padding:.1rem .45rem; border-radius:1rem; background:#f3ecee; color:var(--slate); vertical-align:middle; } .tag.delivered { background:#e3f3e9; color:#3b7d58; } .tag.attempted, .tag.on_hold { background:#fcf1dc; color:#9a6a1f; } .tag.returned, .tag.exception { background:#fbeaed; color:#b0566a; }
+  .hist .tbl { overflow-x:auto; border-radius:.8rem; border:1px solid #f3ecee; }
+  .err-card { padding:1.6rem 1.5rem; display:flex; gap:1rem; align-items:flex-start; } .err-card .medal { width:2.8rem; height:2.8rem; font-size:1.3rem; } .err-card h2 { font-size:1.15rem; font-weight:600; } .err-card p { margin-top:.3rem; font-size:.93rem; color:var(--slate); line-height:1.5; }
+  .err-card.nf .medal { background:#fbeef0; color:#b0566a; } .err-card.api .medal { background:#fcf1dc; color:#9a6a1f; }
+  .again { margin-top:.9rem; display:flex; gap:.6rem; flex-wrap:wrap; }
+  .meta { font-size:.8rem; color:#a497a0; text-align:right; }
+  @media (max-width:1359px) { .trk { grid-template-columns:20.5rem minmax(0,1fr); } .facts dl { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+  @media (max-width:1023px) { .trk { grid-template-columns:minmax(0,1fr); } }
+  @media (max-width:640px) {
+    .steps { grid-template-columns:minmax(0,1fr); gap:0; } .steps li { display:grid; grid-template-columns:2.1rem 1fr; column-gap:.8rem; text-align:left; padding:0 0 1rem; }
+    .steps li::before { top:-1rem; left:1rem; width:3px; height:calc(100% - 1rem); transform:translateX(-50%); } .dot { margin:0; grid-row:span 2; } .steps b { align-self:center; }
+    .facts dl { grid-template-columns:minmax(0,1fr); } .sum .awb { margin-left:0; text-align:left; } .hist td:first-child { white-space:normal; min-width:6.5rem; }
+  }
+</style>
+</head>
+<body>
+<!--__SPRITE__-->
+<div id="loader" role="status" aria-label="Tracking your shipment" hidden><div class="disc"><span><img id="loader-img" src="/rdp-logo" alt="Ramadevi Foods" /></span></div></div>
+
+<header class="top">
+  <div class="top-art"></div>
+  <div class="top-in">
+    <a class="brand" href="/" aria-label="Ramadevi Food Products home" style="color:inherit;text-decoration:none"><img src="__MARK__" alt="" /><b>Ramadevi Food Products</b><i></i><span>Track Your Shipment</span></a>
+    <nav class="nav" aria-label="Main navigation">
+      <div><a class="tab" href="/"><svg class="i solid pin" style="width:.85rem"><use href="#pin"/></svg>PIN Checker</a></div>
+      <div><a class="tab on" href="/track" aria-current="page"><svg class="i" viewBox="0 0 24 24"><path d="M3 7h11v9H3zM14 10h4l3 3v3h-7"/><circle cx="7" cy="17.5" r="1.8"/><circle cx="17.5" cy="17.5" r="1.8"/></svg>Track Shipment</a></div>
+    </nav>
+  </div>
+</header>
+
+<main id="v-track"><div class="trk">
+  <section class="card trk-form">
+    <div class="l-head"><svg class="i solid"><use href="#pin"/></svg><div><h1>Track Your Shipment</h1><p>Enter your Blue Dart AWB number to check your shipment status.</p></div></div>
+    <form id="trk-form" novalidate onsubmit="event.preventDefault(); track();">
+      <label class="field"><svg class="i"><use href="#search"/></svg><input id="awb" name="awb" inputmode="numeric" autocomplete="off" maxlength="20" placeholder="e.g. 76662235090" aria-label="AWB / Waybill number" aria-describedby="awb-err" /><button type="button" class="x" aria-label="Clear" onclick="clearAwb()"><svg class="i"><use href="#x"/></svg></button></label>
+      <div id="awb-err" class="err" role="alert" hidden></div>
+      <button id="go" type="submit" class="go"><svg class="i"><use href="#search"/></svg><span>Track Shipment</span><svg class="i"><use href="#arrow"/></svg></button>
+    </form>
+    <p class="trk-note"><svg class="i"><use href="#info"/></svg><span>Your AWB (waybill) number is on your Blue Dart receipt or in your shipping confirmation. It is usually 11 digits.</span></p>
+  </section>
+  <section class="trk-out" id="out" aria-live="polite">
+    <div class="card trk-empty">
+      <svg class="big" viewBox="0 0 120 64" fill="none" aria-hidden="true"><use href="#truckart"/></svg>
+      <b>Your shipment details will appear here</b>
+      <span>Status, timeline and every scan Blue Dart has recorded for your parcel.</span>
+    </div>
+  </section>
+</div></main>
+
+<svg class="wave" viewBox="0 0 1586 105" preserveAspectRatio="none" aria-hidden="true">
+  <defs><linearGradient id="w1" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#9a5670"/><stop offset="1" stop-color="#85425c"/></linearGradient><linearGradient id="w2" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#85425c"/><stop offset="1" stop-color="#743650"/></linearGradient></defs>
+  <path fill="url(#w1)" d="M0 20C260 16 440 78 600 96 690 106 880 108 1000 97 1180 82 1330 22 1586 0V105H0Z"/><path fill="url(#w2)" d="M0 43C110 40 190 70 270 105H0ZM1586 25C1450 36 1350 78 1250 105H1586Z"/>
+</svg>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const icon = (n, c="") => `<svg class="i ${c}"><use href="#${n}"/></svg>`;
+const MIN_LOADER_MS = 900;
+let busy = false, loaderBlob = null, loaderUrl = null;
+fetch("/rdp-logo").then(r => r.ok ? r.blob() : null).then(b => loaderBlob = b).catch(() => {});
+function loader(on) {
+  if (on && loaderBlob) { if (loaderUrl) URL.revokeObjectURL(loaderUrl); loaderUrl = URL.createObjectURL(loaderBlob); $("loader-img").src = loaderUrl; }
+  $("loader").hidden = !on;
+}
+function showErr(msg) { $("awb-err").textContent = msg; $("awb-err").hidden = !msg; $("awb").setAttribute("aria-invalid", msg ? "true" : "false"); }
+function clearAwb() { $("awb").value = ""; showErr(""); $("awb").focus(); }
+function validate(v) {
+  if (!v) return "Please enter your Blue Dart AWB number.";
+  if (/[^0-9]/.test(v)) return "AWB numbers contain digits only. Please remove letters or symbols.";
+  if (v.length < 8 || v.length > 14) return "Please check the number. Blue Dart AWB numbers are usually 11 digits.";
+  return "";
+}
+
+async function track(fromUrl) {
+  if (busy) return;
+  const awb = $("awb").value.replace(/[\s-]/g, "");
+  $("awb").value = awb;
+  const bad = validate(awb);
+  showErr(bad);
+  if (bad) { $("awb").focus(); return; }
+  busy = true; $("go").disabled = true; loader(true);
+  const wait = new Promise(r => setTimeout(r, MIN_LOADER_MS));
+  let data, status = 0;
+  try {
+    const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 30000);
+    const res = await fetch(`/api/bluedart/track?awb=${encodeURIComponent(awb)}`, { headers: { Accept: "application/json" }, signal: ctrl.signal });
+    clearTimeout(timer); status = res.status;
+    data = await res.json().catch(() => ({ ok:false, error_type:"unavailable", message:"The tracking service returned an unexpected response." }));
+  } catch (e) {
+    data = { ok:false, error_type: e.name === "AbortError" ? "timeout" : "network", message: e.name === "AbortError" ? "Tracking is taking too long. Please try again." : "Could not connect. Please check your internet connection and try again." };
+  }
+  await wait;
+  busy = false; $("go").disabled = false; loader(false);
+  if (data.ok) { renderResult(data); if (!fromUrl) history.replaceState(null, "", `/track?awb=${awb}`); }
+  else if (data.error_type === "validation") showErr(data.message);
+  else renderError(awb, data);
+  if (innerWidth < 1024) $("out").scrollIntoView({ behavior:"smooth", block:"start" });
+}
+
+function renderError(awb, d) {
+  const nf = d.error_type === "not_found" || d.error_type === "no_info";
+  const title = d.error_type === "not_found" ? "AWB not found"
+    : d.error_type === "no_info" ? "No tracking updates yet"
+    : d.error_type === "rate_limited" ? "Please wait a moment"
+    : "We couldn't reach Blue Dart right now";
+  const extra = nf ? "" : `<p>This is a problem with the tracking service, not with your shipment. Your parcel's status has not been checked.</p>`;
+  $("out").innerHTML = `<div class="card err-card ${nf ? "nf" : "api"}"><span class="medal">${icon(nf ? "info" : "warn")}</span><div><h2>${esc(title)}</h2><p>${esc(d.message || "Please try again.")}</p>${extra}
+    <div class="again"><button type="button" class="small-btn" onclick="retry()">${icon("reset")}Try again</button><button type="button" class="small-btn" onclick="another()">Track another AWB</button></div></div></div>`;
+}
+function retry() { track(); }
+function another() { history.replaceState(null, "", "/track"); clearAwb(); window.scrollTo({ top:0, behavior:"smooth" }); }
+
+function renderResult(d) {
+  const tone = d.stage === "delivered" ? "ok" : d.stage === "returned" ? "bad" : d.is_exception ? "alert" : "go-on";
+  const medal = d.stage === "delivered" ? icon("check") : d.is_exception ? icon("warn") : `<svg class="i" viewBox="0 0 24 24"><path d="M3 7h11v9H3zM14 10h4l3 3v3h-7"/><circle cx="7" cy="17.5" r="1.8"/><circle cx="17.5" cy="17.5" r="1.8"/></svg>`;
+  const steps = d.timeline.map(s => {
+    const mark = s.state === "pending" ? "" : icon("check");
+    const sub = s.state === "done" ? [s.when, s.location].filter(Boolean).map(esc).join("<br>") : s.state === "not_reported" ? "No scan reported" : "";
+    return `<li class="st-${s.state}${s.current ? " cur" : ""}"><span class="dot">${mark}</span><b>${esc(s.label)}</b>${sub ? `<small>${sub}</small>` : ""}</li>`;
+  }).join("");
+  const exc = d.exceptions.length ? `<div class="exc">${d.exceptions.map(e => `<div class="${e.key === "returned" ? "ret" : e.key}">${icon("warn")}<span><b>${esc(e.label)}${e.current ? " · current status" : ""}</b>${esc([e.description, e.location, e.when].filter(Boolean).join(" · "))}</span></div>`).join("")}</div>` : "";
+  const facts = [
+    ["AWB / Waybill", d.awb], ["Current status", d.status], ["Booking date", d.booking_date], ["Pickup date", d.pickup_date],
+    ["Origin", d.origin], ["Destination", d.destination], ["Current location", d.current_location],
+    ["Expected delivery", d.stage === "delivered" ? "" : d.expected_delivery], ["Actual delivery", d.actual_delivery],
+    ["Service", d.service], ["Reference no.", d.reference], ["Weight", d.weight ? d.weight + " kg" : ""],
+  ].filter(([, v]) => v).map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("");
+  const remarks = d.remarks.length ? `<div class="remarks"><b>Delivery remarks</b>${d.remarks.map(esc).join(" · ")}</div>` : "";
+  const rows = d.scans.map(s => `<tr><td>${esc(s.when || "—")}</td><td><b>${esc(s.description)}</b>${s.stage && s.stage !== "in_transit" ? `<span class="tag ${s.stage}">${esc(stageName(s.stage))}</span>` : ""}${s.comments ? `<small>${esc(s.comments)}</small>` : ""}</td><td>${esc(s.location || "—")}</td></tr>`).join("");
+  $("out").innerHTML = `
+    <div class="card sum ${tone}"><span class="medal">${medal}</span><div><h2>${esc(d.status || d.stage_label)}</h2><p>${esc(d.stage_label)}${d.status_updated ? " · updated " + esc(d.status_updated) : ""}</p></div>
+      <div class="awb">AWB<b>${esc(d.awb)}</b></div></div>
+    <div class="card tl"><h3>Shipment progress</h3><ol class="steps">${steps}</ol>${exc}</div>
+    <div class="card facts"><h3>Shipment details</h3><dl>${facts}</dl>${remarks}</div>
+    <div class="card hist"><h3>Scan history <span class="tag">${d.scans.length} ${d.scans.length === 1 ? "update" : "updates"}</span></h3>
+      ${rows ? `<div class="tbl"><table><thead><tr><th>Date &amp; time</th><th>Update</th><th>Location</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="state">Blue Dart has not shared any scan events for this shipment yet.</p>`}
+      <div class="again" style="justify-content:space-between;align-items:center"><button type="button" class="small-btn" onclick="another()">Track another AWB</button><span class="meta">Source: ${esc(d.source)} · checked ${esc(d.fetched_at)}</span></div></div>`;
+}
+const NAMES = { booked:"Booked", picked_up:"Picked up", at_destination:"At destination", out_for_delivery:"Out for delivery", delivered:"Delivered", attempted:"Attempted", exception:"Exception", on_hold:"On hold", returned:"Returned" };
+const stageName = k => NAMES[k] || "";
+
+const start = new URLSearchParams(location.search).get("awb");
+if (start) { $("awb").value = start.replace(/[^0-9]/g, "").slice(0, 14); track(true); }
+</script>
+</body>
+</html>
+"""
+
+
+register_tracking(app, page_template=PAGE_TEMPLATE, brand_mark=RDP_MARK)
