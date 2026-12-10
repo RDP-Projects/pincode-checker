@@ -196,23 +196,210 @@ async def check_delhivery(destination: str, client: httpx.AsyncClient) -> dict[s
     }
 
 
-async def check_bluedart(destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
-    code, text = await _fetch_radar(destination, client)
-    if code == 200 and text:
-        return _extract_radar_data(
-            text,
-            "Blue Dart",
-            ["Blue Dart", "BlueDart"],
-            default_eta="Delivery: 1-2 Days",
-            default_cod="COD: Supported (₹50,000)",
-            default_serviceable=True,
-        )
-    return {
-        "status": "manual_check",
-        "serviceable": None,
-        "delivery_text": "Delivery: 1-2 Days",
-        "cod_text": "COD: Supported (₹50,000)",
+# ---------------------------------------------------------------------------
+# Blue Dart: official Location Finder API (GetServicesforPincode)
+# All credentials stay on the server and come from environment variables:
+#   BLUEDART_CLIENT_ID, BLUEDART_CLIENT_SECRET  -> API gateway app (used to get a JWT token)
+#   BLUEDART_LOGIN_ID, BLUEDART_LICENCE_KEY     -> your Blue Dart Login ID and Licence Key
+#   BLUEDART_API_TYPE (optional, default "S"), BLUEDART_BASE_URL (optional, default production)
+# ---------------------------------------------------------------------------
+BLUEDART_TIMEOUT = httpx.Timeout(15.0, connect=8.0)
+BLUEDART_SERVICE_NAMES = {
+    "domesticpriorityinbound": "Domestic Priority",
+    "apexinbound": "Dart Apex (Air)",
+    "groundinbound": "Dart Surfaceline",
+    "apexeconomyinbound": "Apex Economy",
+    "etailcodairinbound": "eTail COD (Air)",
+    "etailcodgroundinbound": "eTail COD (Surface)",
+    "etailprepaidairinbound": "eTail Prepaid (Air)",
+    "etailprepaidgroundinbound": "eTail Prepaid (Surface)",
+    "etailexpresscodairinbound": "eTail Express COD (Air)",
+    "etailexpressprepaidairinbound": "eTail Express Prepaid (Air)",
+}
+_bluedart_token: dict[str, Any] = {"value": "", "exp": 0.0}
+_bluedart_token_lock = asyncio.Lock()
+
+
+class BlueDartError(Exception):
+    """The Blue Dart check could not be completed (this is NOT a 'not serviceable' answer)."""
+
+
+def _bluedart_env(name: str, *alts: str) -> str:
+    for key in (name, *alts):
+        val = (os.getenv(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _bluedart_config() -> dict[str, str]:
+    cfg = {
+        "base": (_bluedart_env("BLUEDART_BASE_URL") or "https://apigateway.bluedart.com/in/transportation").rstrip("/"),
+        "client_id": _bluedart_env("BLUEDART_CLIENT_ID"),
+        "client_secret": _bluedart_env("BLUEDART_CLIENT_SECRET"),
+        "login_id": _bluedart_env("BLUEDART_LOGIN_ID"),
+        "licence_key": _bluedart_env("BLUEDART_LICENCE_KEY", "BLUEDART_LICENSE_KEY"),
+        "api_type": _bluedart_env("BLUEDART_API_TYPE") or "S",
     }
+    missing = [k for k in ("client_id", "client_secret", "login_id", "licence_key") if not cfg[k]]
+    if missing:
+        raise BlueDartError("Blue Dart API is not configured on the server (missing " + ", ".join("BLUEDART_" + m.upper() for m in missing) + ").")
+    return cfg
+
+
+def _jwt_expiry(token: str) -> float:
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        return float(json.loads(base64.urlsafe_b64decode(part)).get("exp") or 0)
+    except Exception:
+        return 0.0
+
+
+async def _bluedart_jwt(client: httpx.AsyncClient, cfg: dict[str, str], force: bool = False) -> str:
+    async with _bluedart_token_lock:
+        if not force and _bluedart_token["value"] and time.time() < _bluedart_token["exp"] - 60:
+            return _bluedart_token["value"]
+        try:
+            resp = await client.get(
+                cfg["base"] + "/token/v1/login",
+                headers={"ClientID": cfg["client_id"], "clientSecret": cfg["client_secret"], "Accept": "application/json"},
+                timeout=BLUEDART_TIMEOUT,
+            )
+        except httpx.TimeoutException:
+            raise BlueDartError("Blue Dart login timed out. Please try again.")
+        except httpx.HTTPError as exc:
+            raise BlueDartError(f"Could not reach Blue Dart ({exc.__class__.__name__}).")
+        if resp.status_code != 200:
+            logging.warning("Blue Dart token HTTP %s: %s", resp.status_code, resp.text[:300])
+            raise BlueDartError(f"Blue Dart login failed (HTTP {resp.status_code}). Check BLUEDART_CLIENT_ID and BLUEDART_CLIENT_SECRET.")
+        try:
+            body = resp.json()
+        except ValueError:
+            body = resp.text
+        token = body.get("JWTToken") if isinstance(body, dict) else str(body or "").strip().strip('"')
+        if not token:
+            raise BlueDartError("Blue Dart login did not return a token.")
+        _bluedart_token.update(value=token, exp=_jwt_expiry(token) or time.time() + 20 * 60)
+        return token
+
+
+def _yes(value: Any) -> bool:
+    return value is True or str(value or "").strip().lower() in {"y", "yes", "true", "1"}
+
+
+def _parse_bluedart(destination: str, body: Any) -> dict[str, Any]:
+    result = body
+    if isinstance(result, dict):
+        for key in ("GetServicesforPincodeResult", "ServiceCenterDetailsReference", "Result"):
+            if isinstance(result.get(key), (dict, list)):
+                result = result[key]
+                break
+    if isinstance(result, list):
+        result = next((x for x in result if isinstance(x, dict)), None)
+    if not isinstance(result, dict):
+        raise BlueDartError("Blue Dart returned an unexpected response.")
+
+    error_msg = str(result.get("ErrorMessage") or "").strip()
+    if _yes(result.get("IsError")):
+        # Only a pincode-specific answer is a confirmed "not available". Anything else (licence,
+        # login, system errors) is a failed check.
+        if re.search(r"pin\s*code|pincode", error_msg, re.I) and re.search(r"invalid|not|no\b|unservic", error_msg, re.I):
+            return _bluedart_unavailable(destination, f"Blue Dart response: {error_msg}")
+        raise BlueDartError(f"Blue Dart error: {error_msg or 'unknown error'}.")
+
+    inbound = {k: v for k, v in result.items() if isinstance(k, str) and k.lower().endswith("inbound")}
+    if not inbound:
+        raise BlueDartError("Blue Dart response did not include service details.")
+    services = [BLUEDART_SERVICE_NAMES.get(k.lower(), re.sub(r"(?<!^)(?=[A-Z])", " ", k[:-7]).strip()) for k, v in inbound.items() if _yes(v)]
+    if not services:
+        return _bluedart_unavailable(destination, "Blue Dart lists no delivery services for this pincode.")
+
+    centre = str(result.get("ServiceCenterCode") or "").strip()
+    area = str(result.get("AreaCode") or "").strip()
+    place = str(result.get("PincodeDescription") or result.get("PinDescription") or "").strip()
+    cod = any("cod" in k.lower() and _yes(v) for k, v in inbound.items())
+    return {
+        "status": "checked",
+        "serviceable": True,
+        "source": "Blue Dart Location Finder API",
+        "message": "Blue Dart delivery is available at this pincode.",
+        "service_centre": " · ".join(x for x in (centre, f"Area {area}" if area else "", place.title()) if x),
+        "service_types": services,
+        "delivery_text": "",
+        "cod_text": "COD: Available" if cod else "COD: Prepaid only",
+    }
+
+
+def _bluedart_unavailable(destination: str, detail: str) -> dict[str, Any]:
+    return {
+        "status": "checked",
+        "serviceable": False,
+        "source": "Blue Dart Location Finder API",
+        "message": "Blue Dart delivery is not available at this pincode.",
+        "detail": detail,
+        "delivery_text": "",
+        "cod_text": "COD: Not Available",
+    }
+
+
+async def bluedart_pincode_services(destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
+    """Calls Blue Dart's GetServicesforPincode. Raises BlueDartError when the check fails."""
+    if not re.fullmatch(r"\d{6}", destination or ""):
+        raise BlueDartError("Enter a valid 6-digit pincode.")
+    cfg = _bluedart_config()
+    payload = {
+        "pinCode": destination,
+        "profile": {"Api_type": cfg["api_type"], "LicenceKey": cfg["licence_key"], "LoginID": cfg["login_id"]},
+    }
+    for attempt in (1, 2):
+        token = await _bluedart_jwt(client, cfg, force=attempt == 2)
+        try:
+            resp = await client.post(
+                cfg["base"] + "/finder/v1/GetServicesforPincode",
+                json=payload,
+                headers={"JWTToken": token, "Content-Type": "application/json", "Accept": "application/json"},
+                timeout=BLUEDART_TIMEOUT,
+            )
+        except httpx.TimeoutException:
+            raise BlueDartError("Blue Dart did not respond in time. Please try again.")
+        except httpx.HTTPError as exc:
+            raise BlueDartError(f"Could not reach Blue Dart ({exc.__class__.__name__}).")
+        if resp.status_code in (401, 403) and attempt == 1:
+            continue  # token expired or revoked: get a fresh one and retry once
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        if resp.status_code != 200:
+            logging.warning("Blue Dart finder HTTP %s for %s: %s", resp.status_code, destination, resp.text[:300])
+            # Blue Dart sometimes answers a pincode-level error with a non-200 status and a JSON body.
+            if isinstance(body, dict) and body:
+                try:
+                    return _parse_bluedart(destination, body)
+                except BlueDartError:
+                    pass
+            raise BlueDartError(f"Blue Dart service error (HTTP {resp.status_code}).")
+        if body is None:
+            raise BlueDartError("Blue Dart returned a response that could not be read.")
+        return _parse_bluedart(destination, body)
+    raise BlueDartError("Blue Dart rejected the login token.")
+
+
+async def check_bluedart(destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
+    try:
+        return await bluedart_pincode_services(destination, client)
+    except BlueDartError as exc:
+        logging.warning("Blue Dart check failed for %s: %s", destination, exc)
+        return {
+            "status": "error",
+            "serviceable": None,  # a failed check is never shown as "not available"
+            "source": "Blue Dart Location Finder API",
+            "message": "Blue Dart check failed. Please try again.",
+            "error": str(exc),
+            "delivery_text": "",
+            "cod_text": "",
+        }
 
 
 async def check_dtdc(destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
@@ -525,6 +712,20 @@ async def check_pincodes(req: CheckRequest):
     return {"results": results}
 
 
+@app.get("/api/bluedart/serviceability")
+async def bluedart_serviceability(pincode: str = ""):
+    """Blue Dart only: GetServicesforPincode for one pincode (credentials stay on the server)."""
+    pin = (pincode or "").strip()
+    if not re.fullmatch(r"\d{6}", pin):
+        return Response(json.dumps({"ok": False, "error": "Enter a valid 6-digit pincode."}), status_code=400, media_type="application/json")
+    async with httpx.AsyncClient(timeout=BLUEDART_TIMEOUT, follow_redirects=True) as client:
+        try:
+            data = await bluedart_pincode_services(pin, client)
+        except BlueDartError as exc:
+            return Response(json.dumps({"ok": False, "pincode": pin, "error": str(exc)}), status_code=502, media_type="application/json")
+    return {"ok": True, "pincode": pin, **data}
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index():
     return PAGE
@@ -768,6 +969,10 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     #m-res { grid-template-rows:auto auto minmax(0,1fr) auto; } #m-res .tbl { display:flex; } #m-res .matrix { height:min(100%, calc(6rem + var(--rows,3) * 5.4rem)); } .matrix thead tr { height:1%; }
     #v-other > .card { display:flex; flex-direction:column; } .o-grid { flex:1; }
   }
+  .rc-card li.msg { color:var(--wine); font-weight:500; } .rc-card.yes li.msg { color:#2f6f4b; } .rc-card.no-svc { background:#fdf6f7; border-color:#f1d9de; } .rc-card.no-svc li.msg { color:#a8465a; } .rc-card.failed { background:#fffaf2; border-color:#f1e0c2; }
+  .types { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:.35rem; margin-top:.55rem; } .types span { font-size:.78rem; padding:.18rem .55rem; border-radius:1rem; background:#fff; border:1px solid #d3e8db; color:#3b7d58; }
+  .api-note { grid-column:1/-1; margin-top:.5rem; font-size:.82rem; color:var(--slate); } .api-note.bad { color:#9a6a1f; }
+  .err-chip { color:#9a6a1f; background:#fbf0dc; }
   @media (max-width:1359px) { .brand i,.brand span { display:none; } .cards { grid-template-columns:repeat(2,minmax(0,1fr)); } .multi,.single { grid-template-columns:20.5rem minmax(0,1fr); } .s-tiles { grid-template-columns:repeat(3,minmax(0,1fr)); } .m-pin .p-head p { white-space:normal; } .landing { grid-template-columns:21.5rem minmax(0,1fr); } .legend { grid-template-columns:1fr 1fr; } }
   @media (max-width:1023px) {
     html { font-size:14.5px; }
@@ -999,6 +1204,7 @@ function chip(s) {
   if (!s || s.pending) return `<span class="chip idle">Not checked</span>`;
   if (s.serviceable === true) return `<span class="chip ok">${icon("check")}Serviceable</span>`;
   if (s.serviceable === false) return `<span class="chip no">${icon("x")}Not Serviceable</span>`;
+  if (s.status === "error") return `<span class="chip err-chip" title="${esc(s.error || "")}">${icon("warn")}Check Failed</span>`;
   return `<span class="chip warn">${icon("warn")}Manual Check</span>`;
 }
 function renderSingle() {
@@ -1006,15 +1212,29 @@ function renderSingle() {
   const by = Object.fromEntries((r.services || []).map(s => [s.id, s]));
   const cards = COURIERS.filter(c => selected.has(c.id)).map(c => {
     const s = by[c.id] || { pending:true, delivery_text:"Delivery: –", cod_text:"COD: –" };
-    return `<article class="rc-card ${s.serviceable === true ? "yes" : ""}"><div>${logo(c)}<h3>${c.name}</h3></div><div><div class="st">${chip(s)}</div><ul><li>${icon("cal")}${esc(s.delivery_text)}</li><li><i>₹</i>${esc(s.cod_text)}</li></ul></div>
+    return `<article class="rc-card ${s.serviceable === true ? "yes" : s.serviceable === false && s.message ? "no-svc" : s.status === "error" ? "failed" : ""}"><div>${logo(c)}<h3>${c.name}</h3></div><div><div class="st">${chip(s)}</div><ul>${cardLines(s)}</ul></div>${apiNote(s)}
       <footer><span>PIN <b>${esc(r.destination)}</b></span>${s.pending ? "" : `<button type="button" class="small-btn" onclick="openDetails('${c.id}')">Check Details ${icon("right")}</button>`}</footer></article>`;
   }).join("");
   $("s-res").innerHTML = `<div class="band bar"><span class="medal"><svg viewBox="0 0 48 48"><use href="#bars"/></svg></span><h2>Serviceability Results</h2><div class="end"><span>Results for PIN: <b>${esc(r.destination)}</b>${r.area ? ` · ${esc(r.area)}` : ""}</span><button type="button" class="small-btn" onclick="downloadServiceReport()">${icon("dl")}Export</button></div></div>
     <div class="cards">${cards || `<div class="empty">Select at least one courier above to view results.</div>`}</div>`;
 }
+function cardLines(s) {
+  const out = [];
+  if (s.message) out.push(`<li class="msg">${esc(s.message)}</li>`);
+  if (s.delivery_text) out.push(`<li>${icon("cal")}${esc(s.delivery_text)}</li>`);
+  if (s.cod_text) out.push(`<li><i>₹</i>${esc(s.cod_text)}</li>`);
+  if (s.service_centre) out.push(`<li>${icon("pin")}Service centre: ${esc(s.service_centre)}</li>`);
+  return out.join("");
+}
+function apiNote(s) {
+  if (s.status === "error") return `<p class="api-note bad">${esc(s.error || "The courier API could not be reached.")}</p>`;
+  if (s.service_types?.length) return `<div class="types">${s.service_types.map(t => `<span>${esc(t)}</span>`).join("")}</div>`;
+  if (s.detail) return `<p class="api-note">${esc(s.detail)}</p>`;
+  return "";
+}
 function openDetails(id) {
   const r = lastData.results[0], s = r.services.find(x => x.id === id), c = COURIERS.find(x => x.id === id), strip = v => esc(String(v || "–").replace(/^(Delivery|COD):\s*/i, ""));
-  $("details").innerHTML = `<div class="d-in"><div class="d-top">${logo(c)}${chip(s)}</div><h2>${c.name}</h2><dl><div><dt>PIN code</dt><dd>${esc(r.destination)}</dd></div><div><dt>Area</dt><dd>${esc(r.area)}</dd></div><div><dt>Delivery estimate</dt><dd>${strip(s.delivery_text)}</dd></div><div><dt>Cash on delivery</dt><dd>${strip(s.cod_text)}</dd></div></dl>
+  $("details").innerHTML = `<div class="d-in"><div class="d-top">${logo(c)}${chip(s)}</div><h2>${c.name}</h2><dl><div><dt>PIN code</dt><dd>${esc(r.destination)}</dd></div><div><dt>Area</dt><dd>${esc(r.area)}</dd></div>${s.message ? `<div><dt>Result</dt><dd>${esc(s.message)}</dd></div>` : ""}${s.delivery_text ? `<div><dt>Delivery estimate</dt><dd>${strip(s.delivery_text)}</dd></div>` : ""}${s.cod_text ? `<div><dt>Cash on delivery</dt><dd>${strip(s.cod_text)}</dd></div>` : ""}${s.service_centre ? `<div><dt>Service centre</dt><dd>${esc(s.service_centre)}</dd></div>` : ""}${s.service_types?.length ? `<div><dt>Service types</dt><dd>${s.service_types.map(esc).join("<br>")}</dd></div>` : ""}${s.error ? `<div><dt>Error</dt><dd>${esc(s.error)}</dd></div>` : ""}${s.source ? `<div><dt>Source</dt><dd>${esc(s.source)}</dd></div>` : ""}</dl>
     <div class="d-act"><button type="button" class="small-btn" onclick="$('details').close()">Close</button><a class="small-btn pri" href="${c.site}" target="_blank" rel="noopener">Courier website</a></div></div>`;
   $("details").showModal();
 }
@@ -1024,7 +1244,7 @@ function renderMulti() {
   $("m-res").innerHTML = `<div class="band done"><span class="medal">${icon("check")}</span><div><h2>Serviceability Check Complete</h2><p>Results for ${rows.length} PIN Codes • ${act.length} ${act.length === 1 ? "Courier" : "Couriers"}</p></div><button type="button" class="small-btn" onclick="downloadServiceReport()">${icon("dl")}Export Results</button></div>
     <div class="filters">${pill("all", "All")}${act.map(c => pill(c.id, c.name)).join("")}</div>
     <div class="card tbl">${cols.length ? `<table class="matrix" style="--rows:${rows.length}"><thead><tr><th>PIN Code</th>${cols.map(c => `<th>${logo(c)}${c.name}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr><td><b>${esc(r.destination)}</b><small>${esc(r.area)}</small></td>${cols.map(c => { const s = r.services.find(x => x.id === c.id); return `<td class="${s?.serviceable === true ? "yes" : ""}">${chip(s)}</td>`; }).join("")}</tr>`).join("")}</tbody></table>` : `<div class="empty">Select at least one courier to view results.</div>`}</div>
-    <div class="card legend"><div class="ok"><span class="medal" style="background:#8be58f">${icon("check")}</span><span><b>Serviceable</b>Courier accepts the PIN</span></div><div class="warn"><span class="medal" style="background:#ffd58a">${icon("warn")}</span><span><b>Manual Check</b>Verify with courier</span></div><div class="no"><span class="medal" style="background:#f9aab6">${icon("x")}</span><span><b>Not Serviceable</b>Courier not available</span></div><div style="background:#fbe6e9">${icon("info")}<span>Results are based on the latest courier response.</span></div></div>`;
+    <div class="card legend"><div class="ok"><span class="medal" style="background:#8be58f">${icon("check")}</span><span><b>Serviceable</b>Courier accepts the PIN</span></div><div class="warn"><span class="medal" style="background:#ffd58a">${icon("warn")}</span><span><b>Manual Check</b>Verify with courier, or the courier API failed</span></div><div class="no"><span class="medal" style="background:#f9aab6">${icon("x")}</span><span><b>Not Serviceable</b>Courier not available</span></div><div style="background:#fbe6e9">${icon("info")}<span>Results are based on the latest courier response.</span></div></div>`;
 }
 function setFilter(id) { activeFilter = id; renderMulti(); }
 
@@ -1069,13 +1289,13 @@ async function runCheck(src) {
 function downloadServiceReport() {
   if (!lastData) return;
   if (!window.XLSX) { alert("The Excel library could not be loaded. Check your internet connection and reload the page."); return; }
-  const rows = [["Destination PIN","Area","Courier","Status","Serviceable","Delivery","COD"]];
+  const rows = [["Destination PIN","Area","Courier","Status","Serviceable","Delivery","COD","Details"]];
   for (const r of lastData.results) for (const s of r.services || []) {
     const ok = s.serviceable;
-    rows.push([r.destination, r.area || "", s.name, ok === true ? "Serviceable" : ok === false ? "Not Serviceable" : "Manual Check", ok === true ? "Yes" : ok === false ? "No" : "Unconfirmed", s.delivery_text || "", s.cod_text || ""]);
+    rows.push([r.destination, r.area || "", s.name, ok === true ? "Serviceable" : ok === false ? "Not Serviceable" : s.status === "error" ? "Check Failed" : "Manual Check", ok === true ? "Yes" : ok === false ? "No" : "Unconfirmed", s.delivery_text || "", s.cod_text || "", [s.message, s.service_centre && "Service centre: " + s.service_centre, s.service_types?.length && "Services: " + s.service_types.join(", "), s.error].filter(Boolean).join(" | ")]);
   }
   const wb = XLSX.utils.book_new(), ws = XLSX.utils.aoa_to_sheet(rows);
-  ws["!cols"] = [16,28,20,20,16,22,28].map(wch => ({ wch }));
+  ws["!cols"] = [16,28,20,20,16,22,28,60].map(wch => ({ wch }));
   XLSX.utils.book_append_sheet(wb, ws, "Serviceability Report");
   XLSX.writeFile(wb, `courier-serviceability-report-${new Date().toISOString().slice(0,10)}.xlsx`);
   $("report-state").textContent = `Report downloaded · ${rows.length - 1} service records`;
