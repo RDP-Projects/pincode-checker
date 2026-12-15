@@ -2574,6 +2574,16 @@ TRACK_PAGE = r"""<!DOCTYPE html>
   .tag { display:inline-block; margin-left:.35rem; font-size:.72rem; padding:.1rem .45rem; border-radius:1rem; background:#f3ecee; color:var(--slate); vertical-align:middle; } .tag.delivered { background:#e3f3e9; color:#3b7d58; } .tag.attempted, .tag.on_hold { background:#fcf1dc; color:#9a6a1f; } .tag.returned, .tag.exception { background:#fbeaed; color:#b0566a; }
   .hist .tbl { overflow-x:auto; border-radius:.8rem; border:1px solid #f3ecee; }
   .upl { margin-top:.8rem; display:flex; align-items:center; justify-content:center; gap:.55rem; padding:.85rem; border:1.5px dashed #e0cdd2; border-radius:.8rem; background:#fdfbfb; font-size:.9rem; font-weight:500; color:var(--wine); cursor:pointer; text-align:center; } .upl:hover { background:#faf5f6; } .upl .i { font-size:1.1rem; color:#a65a74; } .upl input { position:absolute; opacity:0; width:1px; height:1px; }
+  .upl-state { margin-top:.45rem; font-size:.8rem; color:var(--slate); text-align:center; }
+  .sample-btn { width:100%; margin-top:.6rem; height:2.8rem; display:flex; align-items:center; justify-content:center; gap:.55rem; border-radius:.75rem; border:1px solid #e3cfd5; background:#fff; color:var(--wine); font-size:.93rem; font-weight:600; } .sample-btn:hover { background:#faf4f5; border-color:#cfaab5; } .sample-btn .i { font-size:1.1rem; color:#a65a74; }
+  #trk-dialog { width:min(1100px, calc(100vw - 1.5rem)); max-height:calc(100vh - 2rem); padding:0; border:0; border-radius:1.1rem; background:#fbf9f8; color:var(--wine); box-shadow:0 2rem 5rem rgba(60,0,25,.3); }
+  #trk-dialog::backdrop { background:rgba(74,34,48,.35); backdrop-filter:blur(3px); }
+  .dlg-top { position:sticky; top:0; z-index:2; display:flex; align-items:center; justify-content:space-between; gap:1rem; padding:.9rem 1.2rem; background:#fff; border-bottom:1px solid var(--line); } .dlg-top h2 { font-size:1.1rem; font-weight:600; } .dlg-top h2 small { font-weight:400; color:var(--slate); font-size:.85rem; margin-left:.4rem; }
+  .dlg-x { width:2.3rem; height:2.3rem; border-radius:50%; display:grid; place-items:center; color:var(--slate); } .dlg-x:hover { background:#f5edef; }
+  .dlg-body { display:grid; gap:1rem; padding:1rem 1.2rem 1.3rem; }
+  #confirm-dialog { width:min(26rem, calc(100vw - 2rem)); padding:1.5rem; border:0; border-radius:1.1rem; color:var(--wine); box-shadow:0 2rem 5rem rgba(60,0,25,.3); } #confirm-dialog::backdrop { background:rgba(74,34,48,.35); backdrop-filter:blur(3px); }
+  #confirm-dialog h2 { font-size:1.15rem; font-weight:600; display:flex; gap:.6rem; align-items:center; } #confirm-dialog h2 .i { color:#c28a2c; font-size:1.3rem; } #confirm-dialog p { margin-top:.6rem; font-size:.93rem; color:var(--slate); line-height:1.5; }
+  .cf-acts { display:flex; gap:.6rem; margin-top:1.2rem; } .cf-acts > * { flex:1; height:2.7rem; justify-content:center; } .cf-acts .go { width:auto; font-size:.93rem; }
   .upl-row { display:flex; justify-content:space-between; gap:.5rem; margin-top:.45rem; font-size:.8rem; color:var(--slate); } .upl-row button { color:var(--wine-2); font-weight:500; } .upl-row button:hover { text-decoration:underline; }
   #loader-msg { position:absolute; top:calc(50% + 160px); left:0; right:0; text-align:center; font-size:1rem; font-weight:600; color:var(--wine); }
   .bulk-head { padding:1.1rem 1.3rem; display:flex; flex-wrap:wrap; align-items:center; gap:.8rem 1.2rem; } .bulk-head .medal { width:2.8rem; height:2.8rem; font-size:1.3rem; background:#8a3350; color:#fff; } .bulk-head h2 { font-size:1.2rem; font-weight:600; } .bulk-head p { font-size:.88rem; color:var(--slate); margin-top:.1rem; } .bulk-head .acts { margin-left:auto; display:flex; gap:.5rem; flex-wrap:wrap; }
@@ -2613,8 +2623,8 @@ TRACK_PAGE = r"""<!DOCTYPE html>
   <section class="card trk-form">
     <div class="l-head"><svg class="i solid"><use href="#pin"/></svg><div><h1>Track Your Shipment</h1><p id="trk-sub">Enter your Blue Dart AWB number to check your shipment status.</p></div></div>
     <div class="carrier" role="radiogroup" aria-label="Courier">
-      <button type="button" role="radio" aria-checked="true" data-carrier="bluedart" onclick="setCarrier('bluedart')">Blue Dart</button>
-      <button type="button" role="radio" aria-checked="false" data-carrier="dtdc" onclick="setCarrier('dtdc')">DTDC</button>
+      <button type="button" role="radio" aria-checked="true" data-carrier="bluedart" onclick="switchCarrier('bluedart')">Blue Dart</button>
+      <button type="button" role="radio" aria-checked="false" data-carrier="dtdc" onclick="switchCarrier('dtdc')">DTDC</button>
     </div>
     <form id="trk-form" novalidate onsubmit="event.preventDefault(); track();">
       <label class="field"><svg class="i"><use href="#search"/></svg><input id="awb" name="awb" inputmode="numeric" autocomplete="off" maxlength="2000" placeholder="e.g. 76662235090" aria-label="AWB / Waybill number, or several separated by commas" aria-describedby="awb-err" /><button type="button" class="x" aria-label="Clear" onclick="clearAwb()"><svg class="i"><use href="#x"/></svg></button></label>
@@ -2622,7 +2632,8 @@ TRACK_PAGE = r"""<!DOCTYPE html>
       <button id="go" type="submit" class="go"><svg class="i"><use href="#search"/></svg><span>Track Shipment</span><svg class="i"><use href="#arrow"/></svg></button>
     </form>
     <label class="upl"><svg class="i"><use href="#up"/></svg><span>Upload Excel / CSV of AWB numbers</span><input id="awb-file" type="file" accept=".xlsx,.xls,.csv" onchange="uploadFile(event)" /></label>
-    <div class="upl-row"><span id="upl-state">Up to 100 shipments at a time</span><button type="button" onclick="downloadTemplate()">Sample file</button></div>
+    <p class="upl-state" id="upl-state">Up to 100 shipments at a time</p>
+    <button type="button" class="sample-btn" onclick="downloadTemplate()"><svg class="i"><use href="#dl"/></svg>Download sample Excel file</button>
     <p class="trk-note"><svg class="i"><use href="#info"/></svg><span id="trk-hint">Your AWB (waybill) number is on your Blue Dart receipt or in your shipping confirmation. It is usually 11 digits. To track several, separate them with commas.</span></p>
   </section>
   <section class="trk-out" id="out" aria-live="polite">
@@ -2633,6 +2644,16 @@ TRACK_PAGE = r"""<!DOCTYPE html>
     </div>
   </section>
 </div></main>
+
+<dialog id="trk-dialog" aria-labelledby="dlg-title" onclick="if(event.target===this)this.close()">
+  <div class="dlg-top"><h2 id="dlg-title">Shipment details</h2><button type="button" class="dlg-x" aria-label="Close" onclick="$('trk-dialog').close()"><svg class="i"><use href="#x"/></svg></button></div>
+  <div class="dlg-body" id="dlg-body"></div>
+</dialog>
+<dialog id="confirm-dialog" aria-labelledby="cf-title">
+  <h2 id="cf-title"><svg class="i"><use href="#warn"/></svg><span>Switch courier?</span></h2>
+  <p id="cf-text"></p>
+  <div class="cf-acts"><button type="button" class="small-btn" onclick="$('confirm-dialog').close()">Cancel</button><button type="button" class="go" id="cf-ok">Switch and clear</button></div>
+</dialog>
 
 <svg class="wave" viewBox="0 0 1586 105" preserveAspectRatio="none" aria-hidden="true">
   <defs><linearGradient id="w1" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#9a5670"/><stop offset="1" stop-color="#85425c"/></linearGradient><linearGradient id="w2" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#85425c"/><stop offset="1" stop-color="#743650"/></linearGradient></defs>
@@ -2665,6 +2686,21 @@ function setCarrier(c, keep) {
   const k = CARRIERS[carrier];
   $("trk-sub").textContent = k.sub; $("trk-hint").textContent = k.hint; $("awb").placeholder = k.ph; $("awb").inputMode = k.mode;
   if (!keep) { showErr(""); }
+}
+const EMPTY_OUT = $("out").innerHTML;
+function hasWork() { return !!$("awb").value.trim() || lastBulk.length > 0 || !$("out").querySelector(".trk-empty"); }
+function clearAll() {
+  $("awb").value = ""; showErr(""); lastBulk = []; bulkFilter = "all";
+  $("out").innerHTML = EMPTY_OUT; $("upl-state").textContent = "Up to 100 shipments at a time";
+  history.replaceState(null, "", "/track");
+}
+function switchCarrier(c) {
+  if (c === carrier || busy) return;
+  if (!hasWork()) return setCarrier(c);
+  const from = CARRIERS[carrier].name, to = CARRIERS[c].name;
+  $("cf-text").textContent = `Your current ${from} AWB numbers and results will be removed when you switch to ${to}. Nothing is saved, so export them to Excel first if you need them.`;
+  $("cf-ok").onclick = () => { $("confirm-dialog").close(); clearAll(); setCarrier(c); $("awb").focus(); };
+  $("confirm-dialog").showModal();
 }
 function validate(v) {
   if (carrier === "dtdc") {
@@ -2800,24 +2836,25 @@ function renderBulk() {
   const multi = new Set(rows.map(r => r.courier)).size > 1;
   const body = shown.map(([r, i]) => {
     const name = CARRIERS[r.courier]?.name || r.courier;
-    const when = r.ok ? (r.stage === "delivered" ? (r.actual_delivery ? "Delivered " + r.actual_delivery : "Delivered") : (r.expected_delivery && r.stage !== "returned" ? "Expected " + r.expected_delivery : "—")) : "";
+    const booked = r.ok ? (r.booking_date ? esc(r.booking_date) : r.pickup_date ? `${esc(r.pickup_date)}<small>pickup date</small>` : "—") : "";
+    const exp = r.ok ? (r.stage === "delivered" ? (r.actual_delivery ? `${esc(r.actual_delivery)}<small>delivered</small>` : "Delivered") : (r.expected_delivery && r.stage !== "returned" ? esc(r.expected_delivery) : "—")) : "";
     return `<tr class="r-${bucket(r)}"><td><b>${esc(r.awb)}</b>${multi ? `<small>${esc(name)}</small>` : ""}</td><td>${bulkChip(r)}${r.ok && r.status ? `<small>${esc(r.status)}</small>` : ""}</td>
-      ${r.ok ? `<td>${esc(r.current_location || "—")}</td><td>${esc([r.origin, r.destination].filter(Boolean).join(" → ") || "—")}</td><td>${esc(r.status_updated || (r.scans[0] && r.scans[0].when) || "—")}</td><td>${esc(when)}</td><td><button type="button" class="small-btn" onclick="viewOne(${i})">View ${icon("right")}</button></td>`
-             : `<td colspan="4" class="msg">${esc(r.message || "")}</td><td>${r.error_type === "validation" ? "" : `<button type="button" class="small-btn" onclick="retryOne(${i})">${icon("reset")}Retry</button>`}</td>`}</tr>`;
+      ${r.ok ? `<td>${booked}</td><td>${exp}</td><td>${esc(r.destination || "—")}</td><td><button type="button" class="small-btn" onclick="viewOne(${i})" aria-label="Show complete details for ${esc(r.awb)}">Details ${icon("right")}</button></td>`
+             : `<td colspan="3" class="msg">${esc(r.message || "")}</td><td>${r.error_type === "validation" ? "" : `<button type="button" class="small-btn" onclick="retryOne(${i})">${icon("reset")}Retry</button>`}</td>`}</tr>`;
   }).join("");
   const delivered = count("delivered"), problems = count("failed");
   $("out").innerHTML = `
     <div class="card bulk-head"><span class="medal">${icon("check")}</span><div><h2>Tracking complete</h2><p>${rows.length} shipments · ${delivered} delivered${problems ? ` · ${problems} could not be checked` : ""}</p></div>
       <div class="acts"><button type="button" class="small-btn" onclick="exportBulk()">${icon("dl")}Export Excel</button><button type="button" class="small-btn" onclick="another()">Track more</button></div></div>
     <div class="bfil">${tabs.map(([k, l]) => `<button type="button" class="${bulkFilter === k ? "on" : ""}" aria-pressed="${bulkFilter === k}" onclick="bulkFilter='${k}';renderBulk()">${l}<b>${count(k)}</b></button>`).join("")}</div>
-    <div class="card btbl"><div class="tbl"><table><thead><tr><th>AWB</th><th>Status</th><th>Current location</th><th>Route</th><th>Last update</th><th>Delivery</th><th></th></tr></thead><tbody>${body || `<tr><td colspan="7" class="msg">No shipments in this group.</td></tr>`}</tbody></table></div></div>
+    <div class="card btbl"><div class="tbl"><table><thead><tr><th>AWB / Waybill</th><th>Current status</th><th>Booking date</th><th>Expected delivery</th><th>Destination</th><th></th></tr></thead><tbody>${body || `<tr><td colspan="6" class="msg">No shipments in this group.</td></tr>`}</tbody></table></div></div>
     ${problems ? `<p class="state" style="font-size:.85rem">"Check failed" means the courier's tracking service could not be reached or rejected the request. It says nothing about the shipment itself. Use Retry to check again.</p>` : ""}`;
 }
 function viewOne(i) {
   const r = lastBulk[i]; if (!r || !r.ok) return;
-  renderResult(r);
-  $("out").insertAdjacentHTML("afterbegin", `<div><button type="button" class="back" onclick="renderBulk()">${icon("arrow")}Back to all ${lastBulk.length} results</button></div>`);
-  $("out").scrollIntoView({ behavior:"smooth", block:"start" });
+  $("dlg-title").innerHTML = `Shipment details <small>${esc(CARRIERS[r.courier]?.name || "")} · ${esc(r.awb)}</small>`;
+  $("dlg-body").innerHTML = resultHTML(r, false);
+  $("trk-dialog").showModal(); $("dlg-body").scrollTop = 0; $("trk-dialog").scrollTop = 0;
 }
 async function retryOne(i) {
   const r = lastBulk[i]; if (!r || busy) return;
@@ -2876,7 +2913,8 @@ async function uploadFile(ev) {
   finally { ev.target.value = ""; }
 }
 
-function renderResult(d) {
+function renderResult(d) { $("out").innerHTML = resultHTML(d, true); }
+function resultHTML(d, withActions) {
   const tone = d.stage === "delivered" ? "ok" : d.stage === "returned" ? "bad" : d.is_exception ? "alert" : "go-on";
   const medal = d.stage === "delivered" ? icon("check") : d.is_exception ? icon("warn") : `<svg class="i" viewBox="0 0 24 24"><path d="M3 7h11v9H3zM14 10h4l3 3v3h-7"/><circle cx="7" cy="17.5" r="1.8"/><circle cx="17.5" cy="17.5" r="1.8"/></svg>`;
   const steps = d.timeline.map(s => {
@@ -2893,14 +2931,14 @@ function renderResult(d) {
   ].filter(([, v]) => v).map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("");
   const remarks = d.remarks.length ? `<div class="remarks"><b>Delivery remarks</b>${d.remarks.map(esc).join(" · ")}</div>` : "";
   const rows = d.scans.map(s => `<tr><td>${esc(s.when || "—")}</td><td><b>${esc(s.description)}</b>${s.stage && s.stage !== "in_transit" ? `<span class="tag ${s.stage}">${esc(stageName(s.stage))}</span>` : ""}${s.comments ? `<small>${esc(s.comments)}</small>` : ""}</td><td>${esc(s.location || "—")}</td></tr>`).join("");
-  $("out").innerHTML = `
+  return `
     <div class="card sum ${tone}"><span class="medal">${medal}</span><div><h2>${esc(d.status || d.stage_label)}</h2><p>${esc(d.stage_label)}${d.status_updated ? " · updated " + esc(d.status_updated) : ""}</p></div>
       <div class="awb">AWB<b>${esc(d.awb)}</b></div></div>
     <div class="card tl"><h3>Shipment progress</h3><ol class="steps">${steps}</ol>${exc}</div>
     <div class="card facts"><h3>Shipment details</h3><dl>${facts}</dl>${remarks}</div>
     <div class="card hist"><h3>Scan history <span class="tag">${d.scans.length} ${d.scans.length === 1 ? "update" : "updates"}</span></h3>
       ${rows ? `<div class="tbl"><table><thead><tr><th>Date &amp; time</th><th>Update</th><th>Location</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="state">${esc((CARRIERS[d.courier] || CARRIERS[carrier]).name)} has not shared any scan events for this shipment yet.</p>`}
-      <div class="again" style="justify-content:space-between;align-items:center"><button type="button" class="small-btn" onclick="another()">Track another AWB</button><span class="meta">Source: ${esc(d.source)} · checked ${esc(d.fetched_at)}</span></div></div>`;
+      <div class="again" style="justify-content:space-between;align-items:center">${withActions ? `<button type="button" class="small-btn" onclick="another()">Track another AWB</button>` : "<span></span>"}<span class="meta">Source: ${esc(d.source)} · checked ${esc(d.fetched_at)}</span></div></div>`;
 }
 const NAMES = { booked:"Booked", picked_up:"Picked up", at_destination:"At destination", out_for_delivery:"Out for delivery", delivered:"Delivered", attempted:"Attempted", exception:"Exception", on_hold:"On hold", returned:"Returned" };
 const stageName = k => NAMES[k] || "";
