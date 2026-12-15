@@ -2389,6 +2389,51 @@ async def track_dtdc(awb: str) -> dict[str, Any]:
     return parse_dtdc(awb, data)
 
 
+BULK_BATCH = 10                 # AWBs per request (the page sends large lists in batches)
+BULK_RATE_LIMIT = (20, 60.0)    # bulk requests per minute per visitor (20 x 10 = 200 AWBs/min)
+BULK_CONCURRENCY = 4            # parallel courier calls per request
+_bulk_hits: dict[str, deque] = defaultdict(deque)
+
+
+def _bulk_rate_limited(ip: str) -> int:
+    limit, window = BULK_RATE_LIMIT
+    now = time.time()
+    q = _bulk_hits[ip]
+    while q and now - q[0] > window:
+        q.popleft()
+    if len(q) >= limit:
+        return int(window - (now - q[0])) + 1
+    q.append(now)
+    if len(_bulk_hits) > 5000:
+        for k in [k for k, v in _bulk_hits.items() if not v or now - v[-1] > window][:2500]:
+            _bulk_hits.pop(k, None)
+    return 0
+
+
+def _clean_awb(courier: str, raw: Any) -> tuple[str, str]:
+    """Returns (clean AWB, error message or "")."""
+    awb = re.sub(r"[\s-]", "", str(raw or ""))
+    if re.fullmatch(r"\d+\.0", awb):  # numbers read from Excel
+        awb = awb[:-2]
+    if courier == "dtdc":
+        awb = awb.upper()
+        return awb, "" if DTDC_AWB_RE.fullmatch(awb) else "Not a valid DTDC consignment number (8 to 15 letters or digits)."
+    return awb, "" if AWB_RE.fullmatch(awb) else "Not a valid Blue Dart AWB number (digits only, usually 11)."
+
+
+async def _track_one(courier: str, awb: str, sem: asyncio.Semaphore) -> dict[str, Any]:
+    async with sem:
+        try:
+            result = await (track_dtdc(awb) if courier == "dtdc" else track_awb(awb))
+        except TrackingError as exc:
+            result = {"ok": False, "awb": awb, "error_type": exc.kind, "message": exc.message}
+        except Exception as exc:  # never leak internals or credentials
+            log.exception("Unexpected bulk tracking failure: %s", exc.__class__.__name__)
+            result = {"ok": False, "awb": awb, "error_type": "unavailable", "message": "Something went wrong while tracking. Please try again."}
+    result["courier"] = courier
+    return result
+
+
 def register_tracking(app: Any, page_template: str = "", brand_mark: str = "/rdp-logo") -> None:
     """Adds /track and /api/bluedart/track to the app. Reuses the site's own styles."""
     style = ""
@@ -2424,6 +2469,37 @@ def register_tracking(app: Any, page_template: str = "", brand_mark: str = "/rdp
             return JSONResponse({"ok": False, "awb": clean, "error_type": "unavailable", "message": "Something went wrong while tracking. Please try again."}, status_code=500)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
+    @app.post("/api/track/bulk")
+    async def bulk_track_api(request: Request):
+        """Tracks up to BULK_BATCH AWBs of one courier. Body: {"courier": "bluedart"|"dtdc", "awbs": [...]}"""
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error_type": "validation", "message": "Send a JSON body with courier and awbs."}, status_code=400)
+        courier = str((body or {}).get("courier") or "").lower().replace(" ", "")
+        if courier not in ("bluedart", "dtdc"):
+            return JSONResponse({"ok": False, "error_type": "validation", "message": "Courier must be bluedart or dtdc."}, status_code=400)
+        awbs = (body or {}).get("awbs")
+        if not isinstance(awbs, list) or not awbs:
+            return JSONResponse({"ok": False, "error_type": "validation", "message": "Please enter at least one AWB number."}, status_code=400)
+        if len(awbs) > BULK_BATCH:
+            return JSONResponse({"ok": False, "error_type": "validation", "message": f"Send at most {BULK_BATCH} AWB numbers per request."}, status_code=400)
+        wait = _bulk_rate_limited(_client_ip(request))
+        if wait:
+            return JSONResponse({"ok": False, "error_type": "rate_limited", "message": f"Too many tracking requests. Please wait {wait} seconds and try again."}, status_code=429, headers={"Retry-After": str(wait)})
+        sem = asyncio.Semaphore(BULK_CONCURRENCY)
+        jobs: list[Any] = []
+        for raw in awbs:
+            awb, err = _clean_awb(courier, raw)
+            if err:
+                async def invalid(a: str = awb or str(raw), m: str = err) -> dict[str, Any]:
+                    return {"ok": False, "awb": a, "error_type": "validation", "message": m, "courier": courier}
+                jobs.append(invalid())
+            else:
+                jobs.append(_track_one(courier, awb, sem))
+        results = await asyncio.gather(*jobs)
+        return JSONResponse({"ok": True, "courier": courier, "results": results}, headers={"Cache-Control": "no-store"})
+
     @app.get("/api/dtdc/track")
     async def dtdc_track_api(request: Request, awb: str = ""):
         clean = re.sub(r"[\s-]", "", awb or "").upper()
@@ -2456,6 +2532,7 @@ TRACK_PAGE = r"""<!DOCTYPE html>
 <link rel="icon" href="__MARK__" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<script defer src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 <link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400..800&display=swap" rel="stylesheet" />
 <style>
 /*__SITE_CSS__*/
@@ -2496,6 +2573,14 @@ TRACK_PAGE = r"""<!DOCTYPE html>
   .hist { padding:1.3rem; } .hist table { width:100%; border-collapse:collapse; font-size:.9rem; } .hist th { text-align:left; font-size:.8rem; font-weight:500; color:var(--slate); padding:.6rem .7rem; background:#fcf8f8; } .hist td { padding:.75rem .7rem; border-top:1px solid #f5eeef; vertical-align:top; } .hist td:first-child { white-space:nowrap; color:var(--slate); } .hist td b { font-weight:600; } .hist td small { display:block; color:var(--slate); font-size:.8rem; margin-top:.15rem; }
   .tag { display:inline-block; margin-left:.35rem; font-size:.72rem; padding:.1rem .45rem; border-radius:1rem; background:#f3ecee; color:var(--slate); vertical-align:middle; } .tag.delivered { background:#e3f3e9; color:#3b7d58; } .tag.attempted, .tag.on_hold { background:#fcf1dc; color:#9a6a1f; } .tag.returned, .tag.exception { background:#fbeaed; color:#b0566a; }
   .hist .tbl { overflow-x:auto; border-radius:.8rem; border:1px solid #f3ecee; }
+  .upl { margin-top:.8rem; display:flex; align-items:center; justify-content:center; gap:.55rem; padding:.85rem; border:1.5px dashed #e0cdd2; border-radius:.8rem; background:#fdfbfb; font-size:.9rem; font-weight:500; color:var(--wine); cursor:pointer; text-align:center; } .upl:hover { background:#faf5f6; } .upl .i { font-size:1.1rem; color:#a65a74; } .upl input { position:absolute; opacity:0; width:1px; height:1px; }
+  .upl-row { display:flex; justify-content:space-between; gap:.5rem; margin-top:.45rem; font-size:.8rem; color:var(--slate); } .upl-row button { color:var(--wine-2); font-weight:500; } .upl-row button:hover { text-decoration:underline; }
+  #loader-msg { position:absolute; top:calc(50% + 160px); left:0; right:0; text-align:center; font-size:1rem; font-weight:600; color:var(--wine); }
+  .bulk-head { padding:1.1rem 1.3rem; display:flex; flex-wrap:wrap; align-items:center; gap:.8rem 1.2rem; } .bulk-head .medal { width:2.8rem; height:2.8rem; font-size:1.3rem; background:#8a3350; color:#fff; } .bulk-head h2 { font-size:1.2rem; font-weight:600; } .bulk-head p { font-size:.88rem; color:var(--slate); margin-top:.1rem; } .bulk-head .acts { margin-left:auto; display:flex; gap:.5rem; flex-wrap:wrap; }
+  .bfil { display:flex; flex-wrap:wrap; gap:.45rem; } .bfil button { height:2.1rem; padding:0 .9rem; border-radius:2rem; border:1px solid #eee3e5; background:#fff; font-size:.86rem; font-weight:500; } .bfil button.on { background:#8a3350; border-color:#8a3350; color:#fff; } .bfil b { font-weight:600; margin-left:.3rem; opacity:.8; }
+  .btbl { padding:0; overflow:hidden; } .btbl .tbl { overflow-x:auto; } .btbl table { width:100%; border-collapse:collapse; font-size:.88rem; } .btbl th { text-align:left; font-size:.78rem; font-weight:500; color:var(--slate); padding:.8rem .9rem; background:#fcf8f8; white-space:nowrap; } .btbl td { padding:.8rem .9rem; border-top:1px solid #f5eeef; vertical-align:top; } .btbl td b { font-weight:600; letter-spacing:.02em; } .btbl td small { display:block; color:var(--slate); font-size:.78rem; margin-top:.1rem; }
+  .btbl tr.r-delivered td { background:#f6fbf8; } .btbl .msg { color:var(--slate); font-size:.82rem; max-width:22rem; } .chip.move { color:#7c2f4a; background:#f6e8ec; } .chip.nf { color:#75677a; background:#f3ecee; }
+  .back { display:inline-flex; align-items:center; gap:.4rem; font-size:.9rem; font-weight:500; color:var(--wine-2); padding:.2rem 0; } .back:hover { text-decoration:underline; } .back .i { transform:rotate(180deg); }
   .err-card { padding:1.6rem 1.5rem; display:flex; gap:1rem; align-items:flex-start; } .err-card .medal { width:2.8rem; height:2.8rem; font-size:1.3rem; } .err-card h2 { font-size:1.15rem; font-weight:600; } .err-card p { margin-top:.3rem; font-size:.93rem; color:var(--slate); line-height:1.5; }
   .err-card.nf .medal { background:#fbeef0; color:#b0566a; } .err-card.api .medal { background:#fcf1dc; color:#9a6a1f; }
   .again { margin-top:.9rem; display:flex; gap:.6rem; flex-wrap:wrap; }
@@ -2511,7 +2596,7 @@ TRACK_PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
 <!--__SPRITE__-->
-<div id="loader" role="status" aria-label="Tracking your shipment" hidden><div class="disc"><span><img id="loader-img" src="/rdp-logo" alt="Ramadevi Foods" /></span></div></div>
+<div id="loader" role="status" aria-label="Tracking your shipment" hidden><div class="disc"><span><img id="loader-img" src="/rdp-logo" alt="Ramadevi Foods" /></span></div><p id="loader-msg" aria-live="polite"></p></div>
 
 <header class="top">
   <div class="top-art"></div>
@@ -2532,11 +2617,13 @@ TRACK_PAGE = r"""<!DOCTYPE html>
       <button type="button" role="radio" aria-checked="false" data-carrier="dtdc" onclick="setCarrier('dtdc')">DTDC</button>
     </div>
     <form id="trk-form" novalidate onsubmit="event.preventDefault(); track();">
-      <label class="field"><svg class="i"><use href="#search"/></svg><input id="awb" name="awb" inputmode="numeric" autocomplete="off" maxlength="20" placeholder="e.g. 76662235090" aria-label="AWB / Waybill number" aria-describedby="awb-err" /><button type="button" class="x" aria-label="Clear" onclick="clearAwb()"><svg class="i"><use href="#x"/></svg></button></label>
+      <label class="field"><svg class="i"><use href="#search"/></svg><input id="awb" name="awb" inputmode="numeric" autocomplete="off" maxlength="2000" placeholder="e.g. 76662235090" aria-label="AWB / Waybill number, or several separated by commas" aria-describedby="awb-err" /><button type="button" class="x" aria-label="Clear" onclick="clearAwb()"><svg class="i"><use href="#x"/></svg></button></label>
       <div id="awb-err" class="err" role="alert" hidden></div>
       <button id="go" type="submit" class="go"><svg class="i"><use href="#search"/></svg><span>Track Shipment</span><svg class="i"><use href="#arrow"/></svg></button>
     </form>
-    <p class="trk-note"><svg class="i"><use href="#info"/></svg><span id="trk-hint">Your AWB (waybill) number is on your Blue Dart receipt or in your shipping confirmation. It is usually 11 digits.</span></p>
+    <label class="upl"><svg class="i"><use href="#up"/></svg><span>Upload Excel / CSV of AWB numbers</span><input id="awb-file" type="file" accept=".xlsx,.xls,.csv" onchange="uploadFile(event)" /></label>
+    <div class="upl-row"><span id="upl-state">Up to 100 shipments at a time</span><button type="button" onclick="downloadTemplate()">Sample file</button></div>
+    <p class="trk-note"><svg class="i"><use href="#info"/></svg><span id="trk-hint">Your AWB (waybill) number is on your Blue Dart receipt or in your shipping confirmation. It is usually 11 digits. To track several, separate them with commas.</span></p>
   </section>
   <section class="trk-out" id="out" aria-live="polite">
     <div class="card trk-empty">
@@ -2566,10 +2653,10 @@ function loader(on) {
 function showErr(msg) { $("awb-err").textContent = msg; $("awb-err").hidden = !msg; $("awb").setAttribute("aria-invalid", msg ? "true" : "false"); }
 function clearAwb() { $("awb").value = ""; showErr(""); $("awb").focus(); }
 const CARRIERS = {
-  bluedart: { name:"Blue Dart", api:"/api/bluedart/track", sub:"Enter your Blue Dart AWB number to check your shipment status.", ph:"e.g. 76662235090", mode:"numeric",
-    hint:"Your AWB (waybill) number is on your Blue Dart receipt or in your shipping confirmation. It is usually 11 digits." },
-  dtdc: { name:"DTDC", api:"/api/dtdc/track", sub:"Enter your DTDC consignment number to check your shipment status.", ph:"e.g. D12345678", mode:"text",
-    hint:"Your DTDC consignment (AWB) number is on your DTDC receipt or in your shipping confirmation. It can contain letters and digits." },
+  bluedart: { name:"Blue Dart", api:"/api/bluedart/track", sub:"Enter your Blue Dart AWB number to check your shipment status.", ph:"e.g. 76662235090, 76662235091", mode:"text",
+    hint:"Your AWB (waybill) number is on your Blue Dart receipt or in your shipping confirmation. It is usually 11 digits. To track several, separate them with commas." },
+  dtdc: { name:"DTDC", api:"/api/dtdc/track", sub:"Enter your DTDC consignment number to check your shipment status.", ph:"e.g. D12345678, D12345679", mode:"text",
+    hint:"Your DTDC consignment (AWB) number is on your DTDC receipt or in your shipping confirmation. It can contain letters and digits. To track several, separate them with commas." },
 };
 let carrier = "bluedart";
 function setCarrier(c, keep) {
@@ -2592,8 +2679,27 @@ function validate(v) {
   return "";
 }
 
+// Pasting a column from Excel: keep each line as a separate AWB (one-line boxes would join them).
+$("awb").addEventListener("paste", e => {
+  const t = (e.clipboardData || window.clipboardData)?.getData("text") || "";
+  if (!/[\r\n\t]/.test(t)) return;
+  e.preventDefault();
+  const el = $("awb"), parts = t.split(/[\r\n\t]+/).map(x => x.trim()).filter(Boolean).join(", ");
+  const before = el.value.slice(0, el.selectionStart), after = el.value.slice(el.selectionEnd);
+  el.value = [before.replace(/[,\s]+$/, ""), parts, after.replace(/^[,\s]+/, "")].filter(Boolean).join(", ");
+});
+function splitAwbs(text) {
+  return [...new Set(String(text || "").split(/[,;\n\r\t]+/).map(x => x.replace(/[\s-]/g, "")).map(x => carrier === "dtdc" ? x.toUpperCase() : x).filter(Boolean))];
+}
+
 async function track(fromUrl) {
   if (busy) return;
+  const list = splitAwbs($("awb").value);
+  if (list.length > 1) {
+    if (list.length > MAX_BULK) { showErr(`You can track up to ${MAX_BULK} shipments at a time. You entered ${list.length}.`); return; }
+    showErr(""); $("awb").value = list.join(", ");
+    return trackBulk(list.map(a => ({ awb: a, courier: carrier })));
+  }
   let awb = $("awb").value.replace(/[\s-]/g, "");
   if (carrier === "dtdc") awb = awb.toUpperCase();
   $("awb").value = awb;
@@ -2629,8 +2735,146 @@ function renderError(awb, d) {
   $("out").innerHTML = `<div class="card err-card ${nf ? "nf" : "api"}"><span class="medal">${icon(nf ? "info" : "warn")}</span><div><h2>${esc(title)}</h2><p>${esc(d.message || "Please try again.")}</p>${extra}
     <div class="again"><button type="button" class="small-btn" onclick="retry()">${icon("reset")}Try again</button><button type="button" class="small-btn" onclick="another()">Track another AWB</button></div></div></div>`;
 }
-function retry() { track(); }
+function retry() { lastBulk.length && !$("awb").value ? trackBulk(lastBulk.map(r => ({ awb: r.awb, courier: r.courier }))) : track(); }
 function another() { history.replaceState(null, "", "/track"); clearAwb(); window.scrollTo({ top:0, behavior:"smooth" }); }
+
+/* ---------- bulk tracking ---------- */
+const MAX_BULK = 100, BATCH = 10;
+let lastBulk = [], bulkFilter = "all";
+function loaderMsg(t) { $("loader-msg").textContent = t || ""; }
+async function postBatch(courier, awbs) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 55000);
+      const res = await fetch("/api/track/bulk", { method:"POST", headers:{ "Content-Type":"application/json", Accept:"application/json" }, body: JSON.stringify({ courier, awbs }), signal: ctrl.signal });
+      clearTimeout(timer);
+      const data = await res.json().catch(() => null);
+      if (res.status === 429 && attempt < 2) { await new Promise(r => setTimeout(r, (Number(res.headers.get("Retry-After")) || 10) * 1000)); continue; }
+      if (data && data.ok) return data.results;
+      const msg = (data && data.message) || "The tracking service returned an unexpected response.";
+      return awbs.map(a => ({ ok:false, awb:a, courier, error_type: (data && data.error_type) || "unavailable", message: msg }));
+    } catch (e) {
+      if (attempt === 2) return awbs.map(a => ({ ok:false, awb:a, courier, error_type: e.name === "AbortError" ? "timeout" : "network", message: e.name === "AbortError" ? "Tracking took too long. Please try again." : "Could not connect. Please check your internet connection." }));
+    }
+  }
+}
+async function trackBulk(items) {
+  if (busy || !items.length) return;
+  busy = true; $("go").disabled = true; loader(true);
+  const order = items.map(i => i.courier + ":" + i.awb), out = new Map(), groups = {};
+  items.forEach(i => (groups[i.courier] = groups[i.courier] || []).push(i.awb));
+  let done = 0; loaderMsg(`Tracking 0 of ${items.length}…`);
+  for (const [courier, awbs] of Object.entries(groups)) {
+    for (let i = 0; i < awbs.length; i += BATCH) {
+      const chunk = awbs.slice(i, i + BATCH);
+      const res = await postBatch(courier, chunk);
+      res.forEach((r, k) => out.set(courier + ":" + chunk[k], { ...r, courier }));
+      done += chunk.length; loaderMsg(`Tracking ${done} of ${items.length}…`);
+    }
+  }
+  lastBulk = order.map(k => out.get(k)).filter(Boolean);
+  busy = false; $("go").disabled = false; loader(false); loaderMsg("");
+  bulkFilter = "all"; renderBulk();
+  history.replaceState(null, "", "/track");
+  if (innerWidth < 1024) $("out").scrollIntoView({ behavior:"smooth", block:"start" });
+}
+function bucket(r) {
+  if (!r.ok) return r.error_type === "not_found" || r.error_type === "no_info" ? "notfound" : r.error_type === "validation" ? "invalid" : "failed";
+  if (r.stage === "delivered") return "delivered";
+  if (r.stage === "returned" || r.is_exception) return "exceptions";
+  return "transit";
+}
+function bulkChip(r) {
+  const b = bucket(r);
+  if (b === "delivered") return `<span class="chip ok">${icon("check")}Delivered</span>`;
+  if (b === "exceptions") return `<span class="chip ${r.stage === "returned" ? "no" : "warn"}">${icon("warn")}${esc(r.stage_label || "Exception")}</span>`;
+  if (b === "transit") return `<span class="chip move">${esc(r.stage_label || "In transit")}</span>`;
+  if (b === "notfound") return `<span class="chip nf">${r.error_type === "no_info" ? "No updates yet" : "Not found"}</span>`;
+  if (b === "invalid") return `<span class="chip no">${icon("x")}Invalid number</span>`;
+  return `<span class="chip err-chip">${icon("warn")}Check failed</span>`;
+}
+function renderBulk() {
+  const rows = lastBulk, count = k => rows.filter(r => k === "all" || bucket(r) === k).length;
+  const tabs = [["all","All"],["delivered","Delivered"],["transit","In transit"],["exceptions","Exceptions"],["notfound","Not found"],["failed","Check failed"],["invalid","Invalid"]].filter(([k]) => k === "all" || count(k));
+  const shown = rows.map((r, i) => [r, i]).filter(([r]) => bulkFilter === "all" || bucket(r) === bulkFilter);
+  const multi = new Set(rows.map(r => r.courier)).size > 1;
+  const body = shown.map(([r, i]) => {
+    const name = CARRIERS[r.courier]?.name || r.courier;
+    const when = r.ok ? (r.stage === "delivered" ? (r.actual_delivery ? "Delivered " + r.actual_delivery : "Delivered") : (r.expected_delivery && r.stage !== "returned" ? "Expected " + r.expected_delivery : "—")) : "";
+    return `<tr class="r-${bucket(r)}"><td><b>${esc(r.awb)}</b>${multi ? `<small>${esc(name)}</small>` : ""}</td><td>${bulkChip(r)}${r.ok && r.status ? `<small>${esc(r.status)}</small>` : ""}</td>
+      ${r.ok ? `<td>${esc(r.current_location || "—")}</td><td>${esc([r.origin, r.destination].filter(Boolean).join(" → ") || "—")}</td><td>${esc(r.status_updated || (r.scans[0] && r.scans[0].when) || "—")}</td><td>${esc(when)}</td><td><button type="button" class="small-btn" onclick="viewOne(${i})">View ${icon("right")}</button></td>`
+             : `<td colspan="4" class="msg">${esc(r.message || "")}</td><td>${r.error_type === "validation" ? "" : `<button type="button" class="small-btn" onclick="retryOne(${i})">${icon("reset")}Retry</button>`}</td>`}</tr>`;
+  }).join("");
+  const delivered = count("delivered"), problems = count("failed");
+  $("out").innerHTML = `
+    <div class="card bulk-head"><span class="medal">${icon("check")}</span><div><h2>Tracking complete</h2><p>${rows.length} shipments · ${delivered} delivered${problems ? ` · ${problems} could not be checked` : ""}</p></div>
+      <div class="acts"><button type="button" class="small-btn" onclick="exportBulk()">${icon("dl")}Export Excel</button><button type="button" class="small-btn" onclick="another()">Track more</button></div></div>
+    <div class="bfil">${tabs.map(([k, l]) => `<button type="button" class="${bulkFilter === k ? "on" : ""}" aria-pressed="${bulkFilter === k}" onclick="bulkFilter='${k}';renderBulk()">${l}<b>${count(k)}</b></button>`).join("")}</div>
+    <div class="card btbl"><div class="tbl"><table><thead><tr><th>AWB</th><th>Status</th><th>Current location</th><th>Route</th><th>Last update</th><th>Delivery</th><th></th></tr></thead><tbody>${body || `<tr><td colspan="7" class="msg">No shipments in this group.</td></tr>`}</tbody></table></div></div>
+    ${problems ? `<p class="state" style="font-size:.85rem">"Check failed" means the courier's tracking service could not be reached or rejected the request. It says nothing about the shipment itself. Use Retry to check again.</p>` : ""}`;
+}
+function viewOne(i) {
+  const r = lastBulk[i]; if (!r || !r.ok) return;
+  renderResult(r);
+  $("out").insertAdjacentHTML("afterbegin", `<div><button type="button" class="back" onclick="renderBulk()">${icon("arrow")}Back to all ${lastBulk.length} results</button></div>`);
+  $("out").scrollIntoView({ behavior:"smooth", block:"start" });
+}
+async function retryOne(i) {
+  const r = lastBulk[i]; if (!r || busy) return;
+  busy = true; loader(true); loaderMsg(`Tracking ${r.awb}…`);
+  const [res] = await postBatch(r.courier, [r.awb]);
+  lastBulk[i] = { ...res, courier: r.courier };
+  busy = false; loader(false); loaderMsg(""); renderBulk();
+}
+function exportBulk() {
+  if (!window.XLSX) { alert("The Excel library could not be loaded. Check your internet connection and reload the page."); return; }
+  const rows = [["AWB", "Courier", "Result", "Status", "Stage", "Current location", "Origin", "Destination", "Last update", "Expected delivery", "Actual delivery", "Remarks / error"]];
+  const LABEL = { delivered:"Delivered", transit:"In transit", exceptions:"Exception", notfound:"Not found", failed:"Check failed", invalid:"Invalid number" };
+  for (const r of lastBulk) rows.push([r.awb, CARRIERS[r.courier]?.name || r.courier, LABEL[bucket(r)], r.status || "", r.stage_label || "", r.current_location || "", r.origin || "", r.destination || "",
+    r.status_updated || "", r.stage === "returned" ? "" : (r.expected_delivery || ""), r.actual_delivery || "", r.ok ? (r.remarks || []).join(" · ") : (r.message || "")]);
+  const wb = XLSX.utils.book_new(), ws = XLSX.utils.aoa_to_sheet(rows);
+  ws["!cols"] = [16,12,12,28,22,20,18,18,22,18,22,50].map(wch => ({ wch }));
+  XLSX.utils.book_append_sheet(wb, ws, "Tracking");
+  XLSX.writeFile(wb, `shipment-tracking-${new Date().toISOString().slice(0,10)}.xlsx`);
+}
+function downloadTemplate() {
+  if (!window.XLSX) { alert("The Excel library could not be loaded. Check your internet connection and reload the page."); return; }
+  const ws = XLSX.utils.aoa_to_sheet([["AWB", "Courier"], ["76662235090", "Blue Dart"], ["D12345678", "DTDC"]]);
+  ws["!cols"] = [{ wch: 18 }, { wch: 12 }];
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, "AWBs");
+  XLSX.writeFile(wb, "awb-tracking-sample.xlsx");
+}
+async function uploadFile(ev) {
+  const file = ev.target.files && ev.target.files[0]; if (!file) return;
+  const st = $("upl-state");
+  try {
+    if (!window.XLSX) throw new Error("The Excel library could not be loaded. Check your internet connection and reload the page.");
+    const wb = XLSX.read(await file.arrayBuffer(), { type:"array", raw:false });
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header:1, defval:"", raw:false });
+    if (!rows.length) throw new Error("The file is empty.");
+    const norm = v => String(v || "").toLowerCase().replace(/[^a-z]/g, "");
+    const AWB_H = ["awb","awbno","awbnumber","waybill","waybillno","waybillnumber","consignment","consignmentno","consignmentnumber","cnno","trackingno","trackingnumber","tracking","docketno","docket"];
+    const header = rows[0].map(norm);
+    let col = header.findIndex(h => AWB_H.includes(h)), ccol = header.findIndex(h => ["courier","carrier","couriername","courierpartner","partner"].includes(h));
+    const hasHeader = col >= 0 || ccol >= 0; if (col < 0) col = 0;
+    const items = [], seen = new Set();
+    for (const row of rows.slice(hasHeader ? 1 : 0)) {
+      let awb = String(row[col] ?? "").replace(/[\s-]/g, "").replace(/\.0$/, ""); if (!awb) continue;
+      const cv = ccol >= 0 ? String(row[ccol] || "") : "";
+      const c = /dtdc/i.test(cv) ? "dtdc" : /blue\s*dart|bluedart|\bbd\b/i.test(cv) ? "bluedart" : carrier;
+      if (c === "dtdc") awb = awb.toUpperCase();
+      const key = c + ":" + awb; if (seen.has(key)) continue; seen.add(key);
+      items.push({ awb, courier: c });
+    }
+    if (!items.length) throw new Error("No AWB numbers found. Put them in a column named AWB, or in the first column.");
+    if (items.length > MAX_BULK) throw new Error(`This file has ${items.length} shipments. Please upload up to ${MAX_BULK} at a time.`);
+    const n = items.filter(i => i.courier === "dtdc").length;
+    st.textContent = `${file.name} · ${items.length} shipment${items.length === 1 ? "" : "s"}${ccol >= 0 ? ` (${items.length - n} Blue Dart, ${n} DTDC)` : ` (${CARRIERS[carrier].name})`}`;
+    showErr(""); $("awb").value = "";
+    await trackBulk(items);
+  } catch (e) { st.textContent = e.message || "Could not read this file."; }
+  finally { ev.target.value = ""; }
+}
 
 function renderResult(d) {
   const tone = d.stage === "delivered" ? "ok" : d.stage === "returned" ? "bad" : d.is_exception ? "alert" : "go-on";
@@ -2655,7 +2899,7 @@ function renderResult(d) {
     <div class="card tl"><h3>Shipment progress</h3><ol class="steps">${steps}</ol>${exc}</div>
     <div class="card facts"><h3>Shipment details</h3><dl>${facts}</dl>${remarks}</div>
     <div class="card hist"><h3>Scan history <span class="tag">${d.scans.length} ${d.scans.length === 1 ? "update" : "updates"}</span></h3>
-      ${rows ? `<div class="tbl"><table><thead><tr><th>Date &amp; time</th><th>Update</th><th>Location</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="state">Blue Dart has not shared any scan events for this shipment yet.</p>`}
+      ${rows ? `<div class="tbl"><table><thead><tr><th>Date &amp; time</th><th>Update</th><th>Location</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="state">${esc((CARRIERS[d.courier] || CARRIERS[carrier]).name)} has not shared any scan events for this shipment yet.</p>`}
       <div class="again" style="justify-content:space-between;align-items:center"><button type="button" class="small-btn" onclick="another()">Track another AWB</button><span class="meta">Source: ${esc(d.source)} · checked ${esc(d.fetched_at)}</span></div></div>`;
 }
 const NAMES = { booked:"Booked", picked_up:"Picked up", at_destination:"At destination", out_for_delivery:"Out for delivery", delivered:"Delivered", attempted:"Attempted", exception:"Exception", on_hold:"On hold", returned:"Returned" };
