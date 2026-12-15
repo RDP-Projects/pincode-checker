@@ -604,8 +604,70 @@ async def check_bluedart(destination: str, client: httpx.AsyncClient) -> dict[st
         }
 
 
+DTDC_PINCODE_URLS = (
+    "https://smarttrack.ctbsplus.dtdc.com/ratecalapi/PincodeApiCall",
+    "http://smarttrack.ctbsplus.dtdc.com/ratecalapi/PincodeApiCall",
+)
+
+
+def _dtdc_origin_pin() -> str:
+    # DTDC checks a lane (pickup PIN -> delivery PIN). Set DTDC_ORIGIN_PINCODE in Vercel to your dispatch PIN.
+    origin = (os.getenv("DTDC_ORIGIN_PINCODE") or "").strip()
+    return origin if re.fullmatch(r"\d{6}", origin) else "110001"
+
+
+def _parse_dtdc_official(destination: str, data: Any) -> dict[str, Any] | None:
+    """Reads DTDC's official PincodeApiCall reply. Returns None when the reply can't be judged."""
+    if not isinstance(data, dict):
+        return None
+    zrows = [r for r in (data.get("ZIPCODE_RESP") or []) if isinstance(r, dict)] if isinstance(data.get("ZIPCODE_RESP"), list) else []
+    messages = " | ".join(str(r.get("MESSAGE") or "") for r in zrows)
+    src = {"source": "DTDC Pincode API (official)"}
+    if re.search(r"DEST\s*PIN[^|]*(not valid|invalid|not serviceable)", messages, re.I):
+        return {"status": "checked", "serviceable": False, "delivery_text": "", "cod_text": "COD: Not Available",
+                "message": "DTDC does not deliver to this pincode.", **src}
+    if re.search(r"ORG\s*PIN[^|]*(not valid|invalid)", messages, re.I):
+        logging.warning("DTDC official API: origin PIN %s rejected; set DTDC_ORIGIN_PINCODE to your dispatch PIN", _dtdc_origin_pin())
+        return None
+    row = next((r for r in zrows if str(r.get("MESSAGE") or "").strip().upper() == "SUCCESS"), None)
+    if row is not None:
+        flag = str(row.get("SERVFLAG") or "").strip().upper()
+        cod = str(row.get("SERV_COD") or "").strip().upper()
+        cod_text = "COD: Available" if cod == "Y" else "COD: Prepaid only" if cod == "N" else ""
+        if flag == "Y":
+            return {"status": "checked", "serviceable": True, "delivery_text": "", "cod_text": cod_text,
+                    "message": "DTDC delivers to this pincode.", **src}
+        if flag == "N":
+            return {"status": "checked", "serviceable": False, "delivery_text": "", "cod_text": "COD: Not Available",
+                    "message": "DTDC does not deliver to this pincode.", **src}
+    return None
+
+
 async def check_dtdc(destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
-    """DTDC's own PIN serviceability API (the one behind dtdc.com > Support > Service Guide)."""
+    """DTDC's official pincode serviceability API first; DTDC's own website lookup only as a backup."""
+    body = {"orgPincode": _dtdc_origin_pin(), "desPincode": destination}
+    for url in DTDC_PINCODE_URLS:
+        started = time.perf_counter()
+        try:
+            resp = await client.post(url, json=body, headers={"Content-Type": "application/json", "Accept": "application/json"})
+        except httpx.HTTPError as exc:
+            logging.warning("DTDC official pincode API %s failed: %s", url.split(":")[0], exc.__class__.__name__)
+            continue
+        logging.getLogger("dtdc.tracking").info("DTDC official pincode API -> HTTP %s in %.0f ms: %s", resp.status_code,
+                     (time.perf_counter() - started) * 1000, re.sub(r"\s+", " ", resp.text or "")[:300])
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        result = _parse_dtdc_official(destination, data) if resp.status_code == 200 else None
+        if result is not None:
+            return result
+        break  # reachable but no clear answer: use the backup below
+    return await _check_dtdc_website(destination, client)
+
+
+async def _check_dtdc_website(destination: str, client: httpx.AsyncClient) -> dict[str, Any]:
+    """Backup: DTDC's own website lookup (dtdc.com > Support > Service Guide)."""
     manual = {
         "status": "manual_check",
         "serviceable": None,
