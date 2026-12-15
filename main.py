@@ -204,7 +204,10 @@ async def check_delhivery(destination: str, client: httpx.AsyncClient) -> dict[s
 # All credentials stay on the server and come from environment variables:
 #   BLUEDART_CLIENT_ID, BLUEDART_CLIENT_SECRET  -> API gateway app (used to get a JWT token)
 #   BLUEDART_LOGIN_ID, BLUEDART_LICENCE_KEY     -> your Blue Dart Login ID and Licence Key
-#   BLUEDART_API_TYPE (optional, default "S"), BLUEDART_BASE_URL (optional, default production)
+#   BLUEDART_API_TYPE (optional, default "T"), BLUEDART_BASE_URL (optional, default production)
+# Note: Blue Dart has retired the NetConnect (SOAP) pincode Finder service; its published
+# addresses (Ver1.7 - Ver1.10 ShippingAPI/Finder/ServiceFinderQuery.svc) return "not found".
+# The API gateway below is the only live pincode service.
 # ---------------------------------------------------------------------------
 BLUEDART_TIMEOUT = httpx.Timeout(15.0, connect=8.0)
 BLUEDART_SERVICE_NAMES = {
@@ -280,7 +283,7 @@ def _bluedart_config_report() -> dict[str, Any]:
         val, issues = _bluedart_clean(os.getenv(raw_key) or "") if raw_key else ("", [])
         report[label] = {"set": bool(val), "from": raw_key, "length": len(val), "issues": issues}
     api_type = _bluedart_env("BLUEDART_API_TYPE")
-    report["Api_type"] = {"value": api_type or "S", "source": "BLUEDART_API_TYPE" if api_type else "default (Blue Dart docs: S = Shipping API)"}
+    report["Api_type"] = {"value": api_type or "T", "source": "BLUEDART_API_TYPE" if api_type else "default (T)"}
     base = _bluedart_env("BLUEDART_BASE_URL")
     report["base_url"] = {"value": base or BLUEDART_PROD_BASE, "source": "BLUEDART_BASE_URL" if base else "default (production)"}
     return report
@@ -293,7 +296,7 @@ def _bluedart_config() -> dict[str, str]:
         "client_secret": _bluedart_env("BLUEDART_CLIENT_SECRET"),
         "login_id": _bluedart_env("BLUEDART_LOGIN_ID"),
         "licence_key": _bluedart_env("BLUEDART_LICENCE_KEY", "BLUEDART_LICENSE_KEY"),
-        "api_type": (_bluedart_env("BLUEDART_API_TYPE") or "S").upper(),
+        "api_type": (_bluedart_env("BLUEDART_API_TYPE") or "T").upper(),
     }
     missing = [k for k in ("client_id", "client_secret", "login_id", "licence_key") if not cfg[k]]
     if missing:
@@ -515,6 +518,11 @@ async def bluedart_pincode_services(destination: str, client: httpx.AsyncClient)
             # A pincode-specific answer ("invalid pincode") in a 400 is still a real "not available" result.
             if isinstance(body, dict) and body and re.search(r"pin\s*code|pincode", reason, re.I) and re.search(r"invalid|not|unservic", reason, re.I) and not re.search(r"licen|login|api_?type|profile", reason, re.I):
                 return _bluedart_unavailable(destination, f"Blue Dart response: {reason}")
+            if re.search(r"user\s*does\s*not\s*exist", reason, re.I):
+                raise BlueDartError(
+                    f"Blue Dart has not enabled the pincode API for this Login ID (Api_type={cfg['api_type']}): {reason}. "
+                    "Ask your Blue Dart account manager to activate the Location Finder (GetServicesforPincode) API on the API gateway."
+                )
             raise BlueDartError(
                 f"Blue Dart rejected the pincode request (HTTP {resp.status_code}, Api_type={cfg['api_type']}): {reason}"
             )
@@ -1881,8 +1889,9 @@ PAGE = PAGE_TEMPLATE.replace("__MARK__", RDP_MARK).replace("__LOGOS__", json.dum
 #     BLUEDART_TRACKING_LICENSE_KEY   Tracking API Licence Key                        (required)
 #     BLUEDART_CLIENT_ID              DHL developer portal Consumer Key   (gateway only)
 #     BLUEDART_CLIENT_SECRET          DHL developer portal Consumer Secret (gateway only)
-#     BLUEDART_TRACKING_MODE          optional: "gateway" or "legacy" (default: gateway when the
-#                                     client ID and secret are set, otherwise legacy)
+#     BLUEDART_TRACKING_MODE          optional: "legacy" (default, NetConnect) or "gateway".
+#                                     The client ID/secret may stay set for the pincode check;
+#                                     tracking only uses the gateway if this is set to "gateway".
 # ===========================================================================
 log = logging.getLogger("bluedart.tracking")
 
@@ -1928,7 +1937,7 @@ def _config() -> dict[str, str]:
     }
     missing = [n for n, k in (("BLUEDART_LOGIN_ID", "login_id"), ("BLUEDART_TRACKING_LICENSE_KEY", "licence_key")) if not cfg[k]]
     if cfg["mode"] not in ("gateway", "legacy"):
-        cfg["mode"] = "gateway" if cfg["client_id"] and cfg["client_secret"] else "legacy"
+        cfg["mode"] = "legacy"
     if cfg["mode"] == "gateway":
         missing += [n for n, k in (("BLUEDART_CLIENT_ID", "client_id"), ("BLUEDART_CLIENT_SECRET", "client_secret")) if not cfg[k]]
     if missing:
