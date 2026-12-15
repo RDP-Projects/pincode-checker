@@ -1007,6 +1007,11 @@ async def index():
     return PAGE
 
 
+@app.get("/pincode", response_class=HTMLResponse)
+async def pincode_page():
+    return PAGE
+
+
 # ---------------------------------------------------------------------------
 # Web page
 # ---------------------------------------------------------------------------
@@ -1326,6 +1331,50 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
   }
   @media (prefers-reduced-motion:reduce) { main:not([hidden]), dialog[open] { animation:none; } .tile, .go { transition:none; } }
 
+
+  /* ===================== v7: home, stacked layouts ===================== */
+  #loader { background:rgba(255,252,252,.12); backdrop-filter:none; -webkit-backdrop-filter:none; }
+  .disc { box-shadow:0 18px 50px rgba(80,40,55,.22),0 0 0 8px rgba(255,255,255,.55); }
+
+  .home { max-width:1100px; margin:0 auto; padding:clamp(1rem,5vh,3.5rem) 0 1.5rem; }
+  .home-intro { text-align:center; } .home-intro h1 { font-size:clamp(1.5rem,2.4vw,2.1rem); font-weight:600; letter-spacing:-.025em; } .home-intro p { margin-top:.5rem; font-size:1rem; color:var(--slate); }
+  .home-tiles { display:grid; grid-template-columns:1fr 1fr; gap:1.4rem; margin-top:clamp(1.4rem,4vh,2.6rem); }
+  .home-tile { position:relative; display:flex; flex-direction:column; align-items:flex-start; gap:.55rem; padding:2rem 2rem 1.7rem; min-height:clamp(15rem,36vh,19rem); text-align:left; color:var(--wine); text-decoration:none; border:1px solid #efe6e8; border-radius:1.4rem; background:radial-gradient(120% 80% at 100% 0%,#fbeff2 0%,#fff 55%); box-shadow:0 1px 2px rgba(80,40,55,.04),0 24px 48px -30px rgba(80,40,55,.35); transition:transform .3s cubic-bezier(.2,.8,.2,1),box-shadow .3s,border-color .3s; overflow:hidden; }
+  .home-tile::after { content:''; position:absolute; right:-3rem; bottom:-3rem; width:11rem; height:11rem; border-radius:50%; background:radial-gradient(circle,rgba(166,90,116,.1),transparent 70%); transition:transform .4s; }
+  .home-tile:hover { transform:translateY(-5px); border-color:#e2c8cf; box-shadow:0 30px 60px -30px rgba(80,40,55,.45); } .home-tile:hover::after { transform:scale(1.25); }
+  .home-tile:active { transform:translateY(-2px) scale(.995); }
+  .ht-icon { display:grid; place-items:center; width:3.4rem; height:3.4rem; border-radius:1rem; background:linear-gradient(160deg,#93385a,#6c2742); color:#fff; font-size:1.5rem; box-shadow:0 12px 22px -12px rgba(108,39,66,.7); margin-bottom:.6rem; } .ht-icon .i.solid { width:1.1rem; }
+  .home-tile > b { font-size:1.45rem; font-weight:600; letter-spacing:-.02em; } .ht-text { font-size:.97rem; color:var(--slate); line-height:1.5; max-width:30rem; }
+  .ht-tags { display:flex; flex-wrap:wrap; gap:.4rem; margin-top:.3rem; } .ht-tags em { font-style:normal; font-size:.78rem; font-weight:500; padding:.25rem .65rem; border-radius:999px; background:#f6edf0; color:#7c2f4a; }
+  .ht-go { margin-top:auto; padding-top:1.2rem; display:inline-flex; align-items:center; gap:.5rem; font-size:.95rem; font-weight:600; color:#8a3350; } .ht-go .i { transition:transform .25s; } .home-tile:hover .ht-go .i { transform:translateX(4px); }
+
+  /* PIN checker: query bar on top, tiles below */
+  .pin-stack { display:grid; gap:1rem; }
+  .qbar { display:grid; grid-template-columns:auto minmax(14rem,1fr) auto; align-items:center; gap:.9rem 1.4rem; padding:1.15rem 1.3rem; }
+  .qbar-head { display:flex; align-items:center; gap:.85rem; } .qbar-ic { display:grid; place-items:center; width:2.7rem; height:2.7rem; border-radius:.85rem; background:#f6e9ed; color:#a65a74; } .qbar-ic .i.solid { width:1rem; height:1.35rem; }
+  .qbar-head h1 { font-size:1.18rem; font-weight:600; letter-spacing:-.015em; white-space:nowrap; } .qbar-head p { font-size:.84rem; color:var(--slate); }
+  .qbar .field { height:3.1rem; margin:0; padding:0 .7rem 0 1rem; } .qbar .field > .i { font-size:1.1rem; width:.85rem; margin-right:.7rem; color:#a65a74; } .qbar input { font-size:1.08rem; letter-spacing:.02em; }
+  .qbar .go { width:auto; height:3.1rem; padding:0 1.5rem; gap:.6rem; font-size:.98rem; white-space:nowrap; } .qbar .go .i { font-size:1.1rem; }
+  .qbar-err { grid-column:1/-1; margin:0; }
+  .qbar-recent { grid-column:1/-1; display:flex; align-items:center; gap:.6rem; flex-wrap:wrap; padding-top:.8rem; border-top:1px solid #f4edef; }
+  .rc-lbl { display:inline-flex; align-items:center; gap:.4rem; font-size:.82rem; font-weight:600; color:var(--slate); } .rc-lbl .i { color:#a65a74; }
+  .qbar-recent .rc { display:flex; flex-wrap:wrap; gap:.4rem; margin:0; max-height:none; overflow:visible; }
+  .qbar-recent .rc button { display:inline-flex; height:2rem; padding:0 .8rem; border-radius:999px; background:#faf5f6; border:1px solid #f0e6e9; grid-template-columns:none; transition:background .18s,border-color .18s; } .qbar-recent .rc button:hover { background:#f6ecef; border-color:#e5d2d8; }
+  .qbar-recent .rc b { font-size:.84rem; font-weight:600; letter-spacing:.02em; } .qbar-recent .rc p { font-size:.82rem; padding:0; } .qbar-recent .link { font-size:.82rem; margin-left:auto; display:inline-flex; gap:.3rem; align-items:center; }
+  .pick { overflow:hidden; }
+  .pin-stack .tiles { flex:none; grid-template-rows:none; grid-auto-rows:clamp(8.75rem,19vh,11rem); padding:1.2rem; }
+  .pin-stack .tile .logo { height:clamp(2.1rem,4.6vh,2.8rem); width:46%; max-width:11rem; }
+  #v-home:not([hidden]) { justify-content:center; } #v-home .home { padding-bottom:clamp(1rem,6vh,4rem); } .pin-stack .tile b { margin-top:.75rem; font-size:1.02rem; } .pin-stack .t-state { margin-top:.55rem; }
+  /* unselected couriers: no tick, no green */
+  .tile.off .tick, .mini.off .tick { display:none; }
+  .tile.off { background:#fff; border-color:#efe6e8; box-shadow:none; }
+
+  @media (max-width:1023px) {
+    .home-tiles { grid-template-columns:1fr; } .home-tile { min-height:0; padding:1.5rem; }
+    .qbar { grid-template-columns:1fr auto; } .qbar-head { grid-column:1/-1; } .qbar-head h1 { white-space:normal; }
+  }
+  @media (max-width:640px) { .qbar { grid-template-columns:1fr; } .qbar .go { width:100%; justify-content:center; } .pin-stack .tiles { grid-auto-rows:7.6rem; } .pin-stack .tile .tick { top:.5rem; right:.5rem; width:1.15rem; height:1.15rem; font-size:1.1rem; } .pin-stack .tile .logo { width:58%; margin-top:.6rem; } }
+
   @media (max-width:1180px) { .brand i,.brand span { display:none; } } @media (max-width:1359px) { .cards { grid-template-columns:repeat(2,minmax(0,1fr)); } .multi,.single { grid-template-columns:20.5rem minmax(0,1fr); } .s-tiles { grid-template-columns:repeat(3,minmax(0,1fr)); } .m-pin .p-head p { white-space:normal; } .landing { grid-template-columns:21.5rem minmax(0,1fr); } .legend { grid-template-columns:1fr 1fr; } }
   @media (max-width:1023px) {
     html { font-size:14.5px; }
@@ -1375,7 +1424,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
 <header class="top">
   <div class="top-art"></div>
   <div class="top-in">
-    <button type="button" class="brand" onclick="resetAll()" aria-label="Ramadevi Food Products, start a new check">
+    <button type="button" class="brand" onclick="goHome()" aria-label="Ramadevi Food Products home">
       <img src="__MARK__" alt="" /><b>Ramadevi Food Products</b><i></i><span>Courier Services</span>
     </button>
     <nav class="nav" aria-label="Main navigation">
@@ -1387,20 +1436,40 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
 </header>
 
 <!-- 1. Landing -->
-<main id="v-landing"><div class="landing">
-  <section class="card l-left">
-    <div class="l-head"><svg class="i solid"><use href="#pin"/></svg><div><h1>Destination PIN Code</h1><p>Enter valid 6-digit pin code</p></div></div>
-    <div class="field"><svg class="i solid"><use href="#pin"/></svg><input id="in-landing" inputmode="text" autocomplete="off" aria-label="Destination PIN codes" value="" placeholder="516360" onkeydown="enter(event,'landing')" /><button type="button" class="x" aria-label="Clear" onclick="clearIn('landing')"><svg class="i"><use href="#x"/></svg></button></div>
-    <div id="er-landing" class="err" role="alert" hidden></div>
-    <div class="hint"><svg class="i"><use href="#info"/></svg>You can enter up to 10 PIN codes</div>
+<!-- 0. Home: choose a tool -->
+<main id="v-home" hidden><div class="home">
+  <div class="home-intro"><h1>What would you like to do today?</h1><p>Check courier coverage for a PIN code, or track shipments live with Blue Dart and DTDC.</p></div>
+  <div class="home-tiles">
+    <button type="button" class="home-tile" onclick="openPin()">
+      <span class="ht-icon"><svg class="i solid"><use href="#pin"/></svg></span>
+      <b>PIN Code Checker</b>
+      <span class="ht-text">See which couriers deliver to a PIN code, with COD and delivery details.</span>
+      <span class="ht-tags"><em>6 couriers</em><em>Up to 10 PINs</em><em>Excel report</em></span>
+      <span class="ht-go">Open PIN checker <svg class="i"><use href="#arrow"/></svg></span>
+    </button>
+    <a class="home-tile" href="/track">
+      <span class="ht-icon"><svg class="i" viewBox="0 0 24 24"><path d="M3 7h11v9H3zM14 10h4l3 3v3h-7"/><circle cx="7" cy="17.5" r="1.8"/><circle cx="17.5" cy="17.5" r="1.8"/></svg></span>
+      <b>Track Shipment</b>
+      <span class="ht-text">Live status, timeline and scan history for Blue Dart and DTDC shipments.</span>
+      <span class="ht-tags"><em>Blue Dart</em><em>DTDC</em><em>Up to 100 AWBs</em></span>
+      <span class="ht-go">Open tracking <svg class="i"><use href="#arrow"/></svg></span>
+    </a>
+  </div>
+</div></main>
+
+<!-- 1. PIN checker -->
+<main id="v-landing" hidden><div class="pin-stack">
+  <section class="card qbar">
+    <div class="qbar-head"><span class="qbar-ic"><svg class="i solid"><use href="#pin"/></svg></span><div><h1>Destination PIN Code</h1><p>One or more 6-digit PIN codes, comma separated (up to 10)</p></div></div>
+    <div class="qbar-in">
+      <div class="field"><svg class="i solid"><use href="#pin"/></svg><input id="in-landing" inputmode="text" autocomplete="off" aria-label="Destination PIN codes" value="" placeholder="516360" onkeydown="enter(event,'landing')" /><button type="button" class="x" aria-label="Clear" onclick="clearIn('landing')"><svg class="i"><use href="#x"/></svg></button></div>
+    </div>
     <button type="button" class="go" onclick="runCheck('landing')"><svg class="i"><use href="#search"/></svg><span id="go-label"></span><svg class="i"><use href="#right"/></svg></button>
-    <hr />
-    <div class="rc-h"><svg class="i"><use href="#clock"/></svg>Recent Checks<button type="button" id="rc-all" class="link" onclick="recentAll=!recentAll;renderRecent()"></button></div>
-    <div class="rc" id="rc"></div>
-    <svg class="sky" aria-hidden="true"><use href="#skyline"/></svg>
+    <div id="er-landing" class="err qbar-err" role="alert" hidden></div>
+    <div class="qbar-recent"><span class="rc-lbl"><svg class="i"><use href="#clock"/></svg>Recent</span><div class="rc" id="rc"></div><button type="button" id="rc-all" class="link" onclick="recentAll=!recentAll;renderRecent()"></button></div>
   </section>
-  <section>
-    <div class="band r-head"><span class="medal"><svg viewBox="0 0 48 48"><use href="#box"/></svg></span><div><h2>Select Courier Services</h2><p>Choose up to 6 couriers to check serviceability</p></div>
+  <section class="card pick">
+    <div class="band r-head"><span class="medal"><svg viewBox="0 0 48 48"><use href="#box"/></svg></span><div><h2>Select Courier Services</h2><p>Tap a tile to include or exclude a courier.</p></div>
       <div class="sel-acts"><span class="sel-count" id="sel-count"></span><div class="seg" role="group" aria-label="Courier selection"><button type="button" id="sel-all" onclick="setSelection(true)"><svg class="i"><use href="#check"/></svg>Select all</button><button type="button" id="sel-none" onclick="setSelection(false)"><svg class="i"><use href="#x"/></svg>Clear all</button></div></div></div>
     <div class="tiles" id="tiles"></div>
   </section>
@@ -1478,17 +1547,22 @@ const COURIERS = [
 const logo = c => `<img class="logo" src="${LOGOS[c.id]}" alt="" />`;
 const RECENT_KEY = "ramadevi_rdp_recent_v3", MAX_PINS = 10, MIN_LOADER_MS = 1200;
 const PIN_ERROR = "Enter valid 6-digit PIN code(s), separated by commas.";
-const VIEWS = ["landing","single","multi","other"];
+const VIEWS = ["home","landing","single","multi","other"];
 let selected = new Set(COURIERS.map(c => c.id)), activeFilter = "all", lastData = null, mode = "landing", recentAll = false, masterPins = [];
 
 /* ---------- navigation ---------- */
 function show(view) {
   VIEWS.forEach(v => $("v-" + v).hidden = v !== view);
-  $("nav-pin").classList.toggle("on", view !== "other");
+  $("nav-pin").classList.toggle("on", view !== "other" && view !== "home");
+  $("nav-pin").setAttribute("aria-current", view !== "home" && view !== "other" ? "page" : "false");
+  const path = view === "home" ? "/" : "/pincode";
+  if (location.pathname !== path) history.replaceState(null, "", path);
   closeMenus();
   window.scrollTo(0, 0);
 }
 function showPinChecker() { show(lastData ? mode : "landing"); }
+function openPin() { show("landing"); setTimeout(() => $("in-landing").focus({ preventScroll:true }), 60); }
+function goHome() { show("home"); }
 function showOtherServices() { show("other"); }
 function closeMenus(except) {
   document.querySelectorAll("[data-drop]").forEach(d => { if (d === except) return; d.querySelector(".menu").hidden = true; d.querySelector("[aria-expanded]").setAttribute("aria-expanded", "false"); });
@@ -1546,9 +1620,9 @@ function when(ts) {
 }
 function renderRecent() {
   const items = loadRecent();
-  $("rc-all").hidden = items.length <= 3;
+  $("rc-all").hidden = items.length <= 4;
   $("rc-all").innerHTML = recentAll ? "Show less" : `View All ${icon("arrow")}`;
-  $("rc").innerHTML = items.slice(0, recentAll ? 10 : 3).map(x => `<button type="button" data-recent="${esc(x.label)}" title="${esc(x.label)}"><b>${esc(x.label)}</b><span>${when(x.ts)}</span>${icon("right")}</button>`).join("") || "<p>Your checked PIN codes will appear here.</p>";
+  $("rc").innerHTML = items.slice(0, recentAll ? 10 : 4).map(x => `<button type="button" data-recent="${esc(x.label)}" title="${esc(x.label)} · ${when(x.ts)}"><b>${esc(x.label)}</b></button>`).join("") || "<p>Your checked PIN codes will appear here.</p>";
 }
 $("rc").addEventListener("click", e => { const b = e.target.closest("[data-recent]"); if (b) { $("in-landing").value = b.dataset.recent; runCheck("landing"); } });
 
@@ -1680,6 +1754,7 @@ function compareMasterData() {
 
 $("carriers-list").innerHTML = COURIERS.map(c => `<div>${c.name}<em>Live</em></div>`).join("");
 renderSelectors(); renderRecent();
+show(location.pathname.startsWith("/pincode") ? "landing" : "home");
 </script>
 <script type="speculationrules">{"prerender":[{"source":"list","urls":["/track"],"eagerness":"moderate"}]}</script>
 </body>
@@ -2510,7 +2585,7 @@ async def _track_one(courier: str, awb: str, sem: asyncio.Semaphore) -> dict[str
     return result
 
 
-def register_tracking(app: Any, page_template: str = "", brand_mark: str = "/rdp-logo") -> None:
+def register_tracking(app: Any, page_template: str = "", brand_mark: str = "/rdp-logo", logos: dict[str, str] | None = None) -> None:
     """Adds /track and /api/bluedart/track to the app. Reuses the site's own styles."""
     style = ""
     m = re.search(r"<style>(.*?)</style>", page_template or "", re.S)
@@ -2521,6 +2596,8 @@ def register_tracking(app: Any, page_template: str = "", brand_mark: str = "/rdp
     if m:
         sprite = m.group(1)
     page = TRACK_PAGE.replace("/*__SITE_CSS__*/", style).replace("<!--__SPRITE__-->", sprite).replace("__MARK__", brand_mark)
+    for key in ("bluedart", "dtdc"):
+        page = page.replace(f"__TRK_{key.upper()}__", (logos or {}).get(key, ""))
 
     @app.get("/track", response_class=HTMLResponse)
     async def track_page():
@@ -2623,6 +2700,27 @@ TRACK_PAGE = r"""<!DOCTYPE html>
   .feats b { font-size:.95rem !important; } .feats span { font-size:.8rem; color:var(--slate); }
   @media (max-width:640px) { .feats { grid-template-columns:1fr; } }
   .carrier button { transition:background .2s,color .2s,box-shadow .2s; }
+  /* v7 stacked tracking layout */
+  .trk.trk-stack { grid-template-columns:minmax(0,1fr); grid-template-rows:auto auto 1fr; gap:1rem; }
+  .trk-pick { overflow:hidden; } .trk-title { font-size:1.28rem; font-weight:600; letter-spacing:-.02em; color:var(--wine); }
+  .trk-pick .carrier { display:grid; grid-template-columns:1fr 1fr; gap:1rem; margin:0; padding:1.1rem 1.2rem 1.2rem; background:none; border-radius:0; }
+  .trk-pick .carrier button { position:relative; height:auto; min-height:8.2rem; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:.35rem; padding:1rem; border:1px solid #efe6e8; border-radius:1.1rem; background:#fff; color:var(--wine); font-weight:500; box-shadow:none; transition:transform .25s cubic-bezier(.2,.8,.2,1),box-shadow .25s,border-color .25s,background .25s; }
+  .trk-pick .carrier button:hover { transform:translateY(-3px); box-shadow:0 20px 34px -22px rgba(80,40,55,.35); border-color:#e0c9cf; }
+  .trk-pick .carrier button[aria-checked=true] { border-color:#cfe6d8; background:radial-gradient(120% 70% at 50% 0%,#f2faf5 0%,#fff 62%); box-shadow:0 0 0 3px rgba(79,157,114,.08); }
+  .trk-pick .carrier .logo { height:2.6rem; width:60%; max-width:12rem; object-fit:contain; transition:filter .3s,opacity .3s; }
+  .trk-pick .carrier button[aria-checked=false] .logo { filter:grayscale(1); opacity:.45; }
+  .trk-pick .carrier b { font-size:1.05rem; font-weight:600; margin-top:.35rem; } .trk-pick .carrier button > span:not(.tick) { font-size:.8rem; color:var(--slate); }
+  .trk-pick .carrier .tick { position:absolute; top:.85rem; right:.85rem; width:1.5rem; height:1.5rem; border-radius:50%; display:grid; place-items:center; background:#4f9d72; color:#fff; font-size:1.4rem; box-shadow:0 4px 10px -3px rgba(79,157,114,.6); } .trk-pick .carrier .tick .i { font-size:.62em; stroke-width:3.2; }
+  .trk-pick .carrier button[aria-checked=false] .tick { display:none; }
+  .trk-form { display:block; padding:1.15rem 1.3rem; }
+  .trk-form form { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:.8rem; }
+  .trk-form .field { height:3.1rem; margin:0; } .trk-form .go { margin:0; width:auto; height:3.1rem; padding:0 1.6rem; white-space:nowrap; }
+  .trk-form .err { margin-top:.6rem; }
+  .trk-tools { display:grid; grid-template-columns:1fr 1fr; gap:.7rem; margin-top:.8rem; }
+  .trk-tools .upl, .trk-tools .sample-btn { margin:0; height:2.8rem; padding:0 1rem; } .trk-tools .upl-state { grid-column:1/-1; margin:0; text-align:left; }
+  .trk-form .trk-note { margin-top:.8rem; padding:.6rem .8rem; font-size:.82rem; }
+  .trk-out:has(> .trk-empty) .trk-empty { min-height:18rem; padding:2rem 1.5rem; }
+  @media (max-width:640px) { .trk-pick .carrier { gap:.6rem; padding:.9rem; } .trk-pick .carrier button { min-height:6.8rem; } .trk-pick .carrier button > span:not(.tick) { display:none; } .trk-form form, .trk-tools { grid-template-columns:1fr; } .trk-form .go { width:100%; justify-content:center; } }
   .trk-form { padding-bottom:0; overflow:hidden; } .trk-sky { display:block; width:calc(100% + 2.8rem); height:5.6rem; margin:auto -1.4rem 0; margin-top:max(1.2rem, auto); opacity:.5; flex:none; }
   @media (max-width:1023px) { .trk-sky { margin-top:1.2rem; height:3.5rem; } }
   .trk-form { padding:1.5rem 1.4rem 1.4rem; display:flex; flex-direction:column; }
@@ -2699,30 +2797,33 @@ TRACK_PAGE = r"""<!DOCTYPE html>
   <div class="top-in">
     <a class="brand" href="/" aria-label="Ramadevi Food Products home" style="color:inherit;text-decoration:none"><img src="__MARK__" alt="" /><b>Ramadevi Food Products</b><i></i><span>Courier Services</span></a>
     <nav class="nav" aria-label="Main navigation">
-      <div><a class="tab" href="/"><svg class="i solid pin" style="width:.85rem"><use href="#pin"/></svg>PIN Code Checker</a></div>
+      <div><a class="tab" href="/pincode"><svg class="i solid pin" style="width:.85rem"><use href="#pin"/></svg>PIN Code Checker</a></div>
       <div><a class="tab on" href="/track" aria-current="page"><svg class="i" viewBox="0 0 24 24"><path d="M3 7h11v9H3zM14 10h4l3 3v3h-7"/><circle cx="7" cy="17.5" r="1.8"/><circle cx="17.5" cy="17.5" r="1.8"/></svg>Track Shipment</a></div>
     </nav>
     <div class="carriers"><span class="pill trk-pill" style="cursor:default">Tracking: Blue Dart · DTDC</span></div>
   </div>
 </header>
 
-<main id="v-track"><div class="trk">
-  <section class="card trk-form">
-    <div class="l-head"><svg class="i solid"><use href="#pin"/></svg><div><h1>Track Your Shipment</h1><p id="trk-sub">Enter your Blue Dart AWB number to check your shipment status.</p></div></div>
+<main id="v-track"><div class="trk trk-stack">
+  <section class="card trk-pick">
+    <div class="band r-head"><span class="medal"><svg class="i" style="font-size:1.35rem;color:#8a3350" viewBox="0 0 24 24"><path d="M3 7h11v9H3zM14 10h4l3 3v3h-7"/><circle cx="7" cy="17.5" r="1.8"/><circle cx="17.5" cy="17.5" r="1.8"/></svg></span><div><h1 class="trk-title">Track Your Shipment</h1><p id="trk-sub">Enter your Blue Dart AWB number to check your shipment status.</p></div></div>
     <div class="carrier" role="radiogroup" aria-label="Courier">
-      <button type="button" role="radio" aria-checked="true" data-carrier="bluedart" onclick="switchCarrier('bluedart')">Blue Dart</button>
-      <button type="button" role="radio" aria-checked="false" data-carrier="dtdc" onclick="switchCarrier('dtdc')">DTDC</button>
+      <button type="button" role="radio" aria-checked="true" data-carrier="bluedart" onclick="switchCarrier('bluedart')"><span class="tick"><svg class="i"><use href="#check"/></svg></span><img class="logo" src="__TRK_BLUEDART__" alt="" /><b>Blue Dart</b><span>AWB numbers · usually 11 digits</span></button>
+      <button type="button" role="radio" aria-checked="false" data-carrier="dtdc" onclick="switchCarrier('dtdc')"><span class="tick"><svg class="i"><use href="#check"/></svg></span><img class="logo" src="__TRK_DTDC__" alt="" /><b>DTDC</b><span>Consignment numbers · letters and digits</span></button>
     </div>
+  </section>
+  <section class="card trk-form">
     <form id="trk-form" novalidate onsubmit="event.preventDefault(); track();">
       <label class="field"><svg class="i"><use href="#search"/></svg><input id="awb" name="awb" inputmode="numeric" autocomplete="off" maxlength="2000" placeholder="e.g. 76662235090" aria-label="AWB / Waybill number, or several separated by commas" aria-describedby="awb-err" /><button type="button" class="x" aria-label="Clear" onclick="clearAwb()"><svg class="i"><use href="#x"/></svg></button></label>
-      <div id="awb-err" class="err" role="alert" hidden></div>
       <button id="go" type="submit" class="go"><svg class="i"><use href="#search"/></svg><span>Track Shipment</span><svg class="i"><use href="#arrow"/></svg></button>
     </form>
-    <label class="upl"><svg class="i"><use href="#up"/></svg><span>Upload Excel / CSV of AWB numbers</span><input id="awb-file" type="file" accept=".xlsx,.xls,.csv" onchange="uploadFile(event)" /></label>
-    <p class="upl-state" id="upl-state">Up to 100 shipments at a time</p>
-    <button type="button" class="sample-btn" onclick="downloadTemplate()"><svg class="i"><use href="#dl"/></svg>Download sample Excel file</button>
+    <div id="awb-err" class="err" role="alert" hidden></div>
+    <div class="trk-tools">
+      <label class="upl"><svg class="i"><use href="#up"/></svg><span>Upload Excel / CSV</span><input id="awb-file" type="file" accept=".xlsx,.xls,.csv" onchange="uploadFile(event)" /></label>
+      <button type="button" class="sample-btn" onclick="downloadTemplate()"><svg class="i"><use href="#dl"/></svg>Download sample Excel file</button>
+      <p class="upl-state" id="upl-state">Up to 100 shipments at a time</p>
+    </div>
     <p class="trk-note"><svg class="i"><use href="#info"/></svg><span id="trk-hint">Your AWB (waybill) number is on your Blue Dart receipt or in your shipping confirmation. It is usually 11 digits. To track several, separate them with commas.</span></p>
-    <svg class="sky trk-sky" aria-hidden="true"><use href="#skyline"/></svg>
   </section>
   <section class="trk-out" id="out" aria-live="polite">
     <div class="card trk-empty">
@@ -3040,10 +3141,10 @@ const qs = new URLSearchParams(location.search), start = qs.get("awb");
 setCarrier(qs.get("courier") === "dtdc" ? "dtdc" : "bluedart", true);
 if (start) { $("awb").value = (carrier === "dtdc" ? start.replace(/[^A-Za-z0-9]/g, "").toUpperCase() : start.replace(/[^0-9]/g, "")).slice(0, 15); track(true); }
 </script>
-<script type="speculationrules">{"prerender":[{"source":"list","urls":["/"],"eagerness":"moderate"}]}</script>
+<script type="speculationrules">{"prerender":[{"source":"list","urls":["/pincode"],"eagerness":"moderate"}]}</script>
 </body>
 </html>
 """
 
 
-register_tracking(app, page_template=PAGE_TEMPLATE, brand_mark=RDP_MARK)
+register_tracking(app, page_template=PAGE_TEMPLATE, brand_mark=RDP_MARK, logos=COURIER_LOGOS)
