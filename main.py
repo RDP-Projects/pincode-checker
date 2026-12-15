@@ -1883,7 +1883,7 @@ def _s(d: Any, *keys: str) -> str:
     return ""
 
 
-DATE_FORMATS = ("%d-%m-%Y", "%d %B %Y", "%d-%b-%Y", "%d %b %Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%B-%Y", "%d %b, %Y")
+DATE_FORMATS = ("%d-%m-%Y", "%d%m%Y", "%d %B %Y", "%d-%b-%Y", "%d %b %Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%B-%Y", "%d %b, %Y")
 
 
 def _when(date: str, clock: str = "") -> datetime | None:
@@ -2120,6 +2120,213 @@ def _rate_limited(ip: str) -> int:
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# DTDC AWB tracking (official DTDC tracking API, server-side only)
+#   POST https://blktracksvc.dtdc.com/dtdc-api/rest/JSONCnTrk/getTrackDetails
+#   headers: x-access-token (tracking token) [+ api-key]   body: {"trkType":"cnno","strcnno":AWB,"addtnlDtl":"Y"}
+# Environment variables (Vercel):
+#   DTDC_TRACKING_TOKEN   tracking access token from DTDC            (required)
+#   DTDC_API_KEY          DTDC API key, sent as the api-key header    (optional)
+#   DTDC_TRACK_USERNAME / DTDC_TRACK_PASSWORD  optional: lets the server fetch a new token if DTDC rejects the saved one
+# ---------------------------------------------------------------------------
+DTDC_TRACK_URL = "https://blktracksvc.dtdc.com/dtdc-api/rest/JSONCnTrk/getTrackDetails"
+DTDC_AUTH_URL = "https://blktracksvc.dtdc.com/dtdc-api/api/dtdc/authenticate"
+DTDC_AWB_RE = re.compile(r"^[A-Za-z0-9]{8,15}$")
+_dtdc_token: dict[str, str] = {"value": ""}
+_dtdc_log = logging.getLogger("dtdc.tracking")
+if not _dtdc_log.handlers:  # make DTDC diagnostic lines visible in Vercel's logs
+    _dh = logging.StreamHandler()
+    _dh.setFormatter(logging.Formatter("%(levelname)s %(name)s %(message)s"))
+    _dtdc_log.addHandler(_dh)
+    _dtdc_log.setLevel(logging.INFO)
+    _dtdc_log.propagate = False
+
+
+def _dtdc_config() -> dict[str, str]:
+    cfg = {
+        "token": _env("DTDC_TRACKING_TOKEN", "DTDC_ACCESS_TOKEN", "DTDC_X_ACCESS_TOKEN"),
+        "api_key": _env("DTDC_API_KEY"),
+        "username": _env("DTDC_TRACK_USERNAME"),
+        "password": _env("DTDC_TRACK_PASSWORD"),
+    }
+    if not cfg["token"] and not (cfg["username"] and cfg["password"]):
+        raise TrackingError("config", "DTDC tracking is not set up yet. Missing server setting: DTDC_TRACKING_TOKEN.", 503)
+    return cfg
+
+
+def _dtdc_redact(text: str, cfg: dict[str, str]) -> str:
+    for v in (cfg.get("token"), cfg.get("api_key"), cfg.get("password"), _dtdc_token.get("value")):
+        if v:
+            text = text.replace(v, "[redacted]")
+    return re.sub(r"\s+", " ", text or "").strip()[:500]
+
+
+async def _dtdc_new_token(client: httpx.AsyncClient, cfg: dict[str, str]) -> str:
+    try:
+        r = await client.get(DTDC_AUTH_URL, params={"username": cfg["username"], "password": cfg["password"]}, timeout=TIMEOUT)
+    except httpx.TimeoutException:
+        raise TrackingError("timeout", "DTDC took too long to respond. Please try again.", 504)
+    except httpx.HTTPError as exc:
+        _dtdc_log.warning("DTDC token request failed: %s", exc.__class__.__name__)
+        raise TrackingError("unavailable", "DTDC's tracking service could not be reached. Please try again shortly.", 503)
+    tok = (r.text or "").strip().strip('"')
+    if r.status_code != 200 or not tok or " " in tok or tok.startswith(("{", "<")):
+        _dtdc_log.warning("DTDC token request HTTP %s", r.status_code)
+        raise TrackingError("auth", "DTDC rejected the tracking login. Please check DTDC_TRACK_USERNAME and DTDC_TRACK_PASSWORD.", 502)
+    _dtdc_token["value"] = tok
+    return tok
+
+
+async def _dtdc_fetch(awb: str, client: httpx.AsyncClient, cfg: dict[str, str]) -> Any:
+    token = _dtdc_token["value"] or cfg["token"]
+    if not token:
+        token = await _dtdc_new_token(client, cfg)
+    body = json.dumps({"trkType": "cnno", "strcnno": awb, "addtnlDtl": "Y"})
+    for attempt in (1, 2):
+        headers = {"Content-Type": "application/json", "Accept": "application/json", "x-access-token": token}
+        if cfg["api_key"]:
+            headers["api-key"] = cfg["api_key"]
+        started = time.perf_counter()
+        try:
+            r = await client.post(DTDC_TRACK_URL, content=body, headers=headers, timeout=TIMEOUT)
+        except httpx.TimeoutException:
+            raise TrackingError("timeout", "DTDC took too long to respond. Please try again.", 504)
+        except httpx.HTTPError as exc:
+            _dtdc_log.warning("DTDC tracking request failed: %s", exc.__class__.__name__)
+            raise TrackingError("unavailable", "DTDC's tracking service could not be reached. Please try again shortly.", 503)
+        _dtdc_log.log(logging.INFO if r.status_code == 200 else logging.WARNING,
+                      "DTDC track POST %s -> HTTP %s (%s) in %.0f ms | body: %s", DTDC_TRACK_URL, r.status_code,
+                      r.headers.get("content-type", ""), (time.perf_counter() - started) * 1000, _dtdc_redact(r.text, cfg))
+        auth_fail = r.status_code in (401, 403) or re.search(r"invalid token|token (is )?(invalid|expired)|unauthori[sz]ed|access denied", r.text or "", re.I)
+        if auth_fail:
+            if attempt == 1 and cfg["username"] and cfg["password"]:
+                token = await _dtdc_new_token(client, cfg)
+                continue
+            raise TrackingError("auth", "DTDC rejected the tracking token. Please check DTDC_TRACKING_TOKEN in the server settings.", 502)
+        if r.status_code >= 500:
+            raise TrackingError("unavailable", f"DTDC's tracking service is unavailable right now (HTTP {r.status_code}).", 503)
+        if len(r.content) > MAX_BODY:
+            raise TrackingError("unavailable", "DTDC returned an unexpectedly large response.", 502)
+        try:
+            return r.json()
+        except ValueError:
+            if r.status_code != 200:
+                raise TrackingError("unavailable", f"DTDC could not process the request (HTTP {r.status_code}).", 502)
+            raise TrackingError("unavailable", "DTDC returned a response that could not be read.", 502)
+    raise TrackingError("auth", "DTDC rejected the tracking token.", 502)
+
+
+def _dtdc_date(value: str) -> str:
+    """DTDC sends dates as DDMMYYYY; turn them into DD-MM-YYYY for the shared date helpers."""
+    v = (value or "").strip()
+    return f"{v[:2]}-{v[2:4]}-{v[4:]}" if re.fullmatch(r"\d{8}", v) else v
+
+
+def _dtdc_stage(text: str, code: str) -> str:
+    c = (code or "").upper()
+    if c in ("OFD", "OUTDLV"):  # DTDC's out-for-delivery codes
+        return "out_for_delivery"
+    return _classify(text)
+
+
+def build_tracking_result(awb: str, *, status: str, status_code: str, status_when: str, scans: list[dict[str, Any]], fields: dict[str, str], received_by: str = "", remarks: list[str] | None = None, source: str) -> dict[str, Any]:
+    """Shared result shape and timeline for couriers other than Blue Dart (built only from reported scans)."""
+    if scans and all(s.get("_ts") for s in scans):
+        scans.sort(key=lambda s: (s["_ts"], -s["_i"]), reverse=True)
+    current = _classify(status) if status else (scans[0]["stage"] if scans else "")
+    if scans and current == "in_transit" and scans[0]["stage"] != "in_transit":
+        current = scans[0]["stage"]
+    reached: dict[str, dict[str, str]] = {}
+    for s in reversed(scans):
+        reached.setdefault(s["stage"], {"when": s["when"], "location": s["location"], "description": s["description"]})
+    if current and current not in reached:
+        reached[current] = {"when": status_when, "location": "", "description": status}
+    furthest = max((STAGES.index(st) for st in STAGES if st in reached), default=-1)
+    timeline = [{
+        "key": st, "label": STAGE_LABELS[st],
+        "state": "done" if st in reached else ("not_reported" if i < furthest else "pending"),
+        "when": reached.get(st, {}).get("when", ""), "location": reached.get(st, {}).get("location", ""),
+        "current": st == current,
+    } for i, st in enumerate(STAGES)]
+    exceptions = [{"key": st, "label": STAGE_LABELS[st], "current": st == current, **reached[st]} for st in ("attempted", "on_hold", "exception", "returned") if st in reached]
+    delivered = current == "delivered"
+    dl = next((s for s in scans if s["stage"] == "delivered"), None)
+    return {
+        "ok": True, "awb": fields.get("awb") or awb,
+        "status": status or (scans[0]["description"] if scans else ""), "status_code": status_code,
+        "stage": current, "stage_label": STAGE_LABELS.get(current, ""), "is_exception": current in EXCEPTIONS,
+        "status_updated": status_when, "service": fields.get("service", ""), "reference": fields.get("reference", ""),
+        "booking_date": fields.get("booking_date", ""), "pickup_date": fields.get("pickup_date", ""),
+        "origin": fields.get("origin", ""), "destination": fields.get("destination", ""),
+        "current_location": scans[0]["location"] if scans else "",
+        "expected_delivery": fields.get("expected_delivery", ""),
+        "actual_delivery": (status_when or (dl or {}).get("when", "")) if delivered else "",
+        "received_by": received_by, "remarks": [r for r in ([f"Received by: {received_by}"] if received_by else []) + (remarks or []) if r], "weight": fields.get("weight", ""),
+        "scans": [{k: v for k, v in s.items() if not k.startswith("_")} for s in scans],
+        "timeline": timeline, "exceptions": exceptions, "source": source,
+        "fetched_at": datetime.now().strftime("%d %b %Y, %I:%M %p"),
+    }
+
+
+def parse_dtdc(awb: str, data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise TrackingError("unavailable", "DTDC returned a reply that could not be understood.", 502)
+    headers = [h for h in _find(data, "trackHeader") if isinstance(h, dict)]
+    header = headers[0] if headers else {}
+    details = [d for d in _find(data, "trackDetails") if isinstance(d, dict)]
+    errors = " ".join(str(e if not isinstance(e, dict) else json.dumps(e)) for e in _find(data, "errorDetails") + _find(data, "errorMessage") if e)
+    flag = str(_s(data, "statusFlag", "status")).lower()
+    shipment_no = _s(header, "strShipmentNo", "strCNNo")
+    if not header and not details:
+        if re.search(r"token|unauthori|access", errors, re.I):
+            raise TrackingError("auth", "DTDC rejected the tracking token. Please check DTDC_TRACKING_TOKEN in the server settings.", 502)
+        if not errors or _not_found_text(errors) or re.search(r"invalid|no data|not found|false|failed", errors + " " + flag, re.I):
+            raise TrackingError("not_found", f"No DTDC shipment was found for consignment {awb}. Please check the number and try again.", 404)
+        raise TrackingError("unavailable", "DTDC returned a reply that could not be understood.", 502)
+
+    scans = []
+    for i, d in enumerate(details):
+        desc = _s(d, "strAction", "strActionDesc") or "Scan recorded"
+        remark = _s(d, "sTrRemarks", "strRemarks")
+        date, clock = _dtdc_date(_s(d, "strActionDate", "strDate")), _s(d, "strActionTime", "strTime")
+        loc = _s(d, "strOrigin", "strLocation", "strDestination")
+        scans.append({
+            "description": desc, "date": date, "time": clock, "when": _pretty(date, clock), "location": loc,
+            "code": _s(d, "strCode"), "type": "", "comments": remark if remark and remark.upper() != desc.upper() else "",
+            "stage": _dtdc_stage(f"{desc} {remark}", _s(d, "strCode")), "_ts": _when(date, clock), "_i": i,
+        })
+    status = _s(header, "strStatus")
+    if not status and not scans:
+        raise TrackingError("no_info", f"DTDC has consignment {awb} but no tracking updates are available yet. Please check again later.", 404)
+    status_when = _pretty(_dtdc_date(_s(header, "strStatusTransOn")), _s(header, "strStatusTransTime"))
+    attempts = _s(header, "strNoOfAttempts")
+    weight = _s(header, "strWeight")
+    unit = _s(header, "strWeightUnit")
+    return build_tracking_result(
+        awb,
+        status=status, status_code=_s(header, "strStatusRelCode", "strStatusCode"), status_when=status_when, scans=scans,
+        fields={
+            "awb": shipment_no,
+            "service": _s(header, "strCNProduct", "strMode"),
+            "reference": "" if _s(header, "strRefNo").upper() in ("", "N/A", "NA") else _s(header, "strRefNo"),
+            "booking_date": _pretty(_dtdc_date(_s(header, "strBookedDate", "strBookedOn")), _s(header, "strBookedTime")),
+            "origin": _s(header, "strOrigin"), "destination": _s(header, "strDestination"),
+            "expected_delivery": _pretty(_dtdc_date(_s(header, "strExpectedDeliveryDate", "strEDD"))),
+            "weight": weight if (not unit or unit.lower() == "kg") else f"{weight} {unit}",
+        },
+        received_by=_s(header, "strRcvdBy", "strReceivedBy"),
+        remarks=[_s(header, "strRemarks"), f"Delivery attempts: {attempts}" if attempts not in ("", "0") else "", _s(header, "strStatusRelName")],
+        source="DTDC Tracking API",
+    )
+
+
+async def track_dtdc(awb: str) -> dict[str, Any]:
+    cfg = _dtdc_config()
+    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
+        data = await _dtdc_fetch(awb, client, cfg)
+    return parse_dtdc(awb, data)
+
+
 def register_tracking(app: Any, page_template: str = "", brand_mark: str = "/rdp-logo") -> None:
     """Adds /track and /api/bluedart/track to the app. Reuses the site's own styles."""
     style = ""
@@ -2155,6 +2362,25 @@ def register_tracking(app: Any, page_template: str = "", brand_mark: str = "/rdp
             return JSONResponse({"ok": False, "awb": clean, "error_type": "unavailable", "message": "Something went wrong while tracking. Please try again."}, status_code=500)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
+    @app.get("/api/dtdc/track")
+    async def dtdc_track_api(request: Request, awb: str = ""):
+        clean = re.sub(r"[\s-]", "", awb or "").upper()
+        if not clean:
+            return JSONResponse({"ok": False, "error_type": "validation", "message": "Please enter your DTDC consignment / AWB number."}, status_code=400)
+        if not DTDC_AWB_RE.fullmatch(clean):
+            return JSONResponse({"ok": False, "error_type": "validation", "message": "Please enter a valid DTDC consignment number (8 to 15 letters or digits)."}, status_code=400)
+        wait = _rate_limited(_client_ip(request))
+        if wait:
+            return JSONResponse({"ok": False, "error_type": "rate_limited", "message": f"Too many tracking requests. Please wait {wait} seconds and try again."}, status_code=429, headers={"Retry-After": str(wait)})
+        try:
+            result = await track_dtdc(clean)
+        except TrackingError as exc:
+            return JSONResponse({"ok": False, "awb": clean, "error_type": exc.kind, "message": exc.message}, status_code=exc.http_status)
+        except Exception as exc:  # never leak internals or credentials
+            log.exception("Unexpected DTDC tracking failure: %s", exc.__class__.__name__)
+            return JSONResponse({"ok": False, "awb": clean, "error_type": "unavailable", "message": "Something went wrong while tracking. Please try again."}, status_code=500)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
 
 # ---------------------------------------------------------------------------
 # "Track Your Shipment" page. Uses the PIN checker's own stylesheet and icons.
@@ -2180,6 +2406,9 @@ TRACK_PAGE = r"""<!DOCTYPE html>
   .trk-form .go { height:3.2rem; font-size:1.02rem; gap:.7rem; margin-top:1rem; } .trk-form .go .i { font-size:1.2rem; }
   .trk-form .go:disabled { opacity:.6; cursor:progress; transform:none; }
   .trk-note { margin-top:1.2rem; padding:.8rem .9rem; border-radius:.8rem; background:#faf6f7; font-size:.86rem; color:var(--slate); line-height:1.45; display:flex; gap:.6rem; } .trk-note .i { font-size:1rem; margin-top:.1rem; color:#a497a0; }
+  .carrier { display:grid; grid-template-columns:1fr 1fr; gap:.3rem; margin-top:1.2rem; padding:.3rem; border-radius:.8rem; background:#f7f0f2; }
+  .carrier button { height:2.3rem; border-radius:.6rem; font-size:.92rem; font-weight:500; color:var(--slate); }
+  .carrier button[aria-checked=true] { background:#fff; color:var(--wine); font-weight:600; box-shadow:0 1px 4px rgba(80,40,55,.1); }
   .trk-out { display:grid; gap:1rem; min-width:0; }
   .trk-empty { padding:3rem 2rem; text-align:center; color:var(--slate); display:flex; flex-direction:column; align-items:center; gap:.7rem; font-size:.95rem; }
   .trk-empty svg.big { width:7rem; height:auto; opacity:.85; } .trk-empty b { font-size:1.12rem; color:var(--wine); font-weight:600; }
@@ -2235,13 +2464,17 @@ TRACK_PAGE = r"""<!DOCTYPE html>
 
 <main id="v-track"><div class="trk">
   <section class="card trk-form">
-    <div class="l-head"><svg class="i solid"><use href="#pin"/></svg><div><h1>Track Your Shipment</h1><p>Enter your Blue Dart AWB number to check your shipment status.</p></div></div>
+    <div class="l-head"><svg class="i solid"><use href="#pin"/></svg><div><h1>Track Your Shipment</h1><p id="trk-sub">Enter your Blue Dart AWB number to check your shipment status.</p></div></div>
+    <div class="carrier" role="radiogroup" aria-label="Courier">
+      <button type="button" role="radio" aria-checked="true" data-carrier="bluedart" onclick="setCarrier('bluedart')">Blue Dart</button>
+      <button type="button" role="radio" aria-checked="false" data-carrier="dtdc" onclick="setCarrier('dtdc')">DTDC</button>
+    </div>
     <form id="trk-form" novalidate onsubmit="event.preventDefault(); track();">
       <label class="field"><svg class="i"><use href="#search"/></svg><input id="awb" name="awb" inputmode="numeric" autocomplete="off" maxlength="20" placeholder="e.g. 76662235090" aria-label="AWB / Waybill number" aria-describedby="awb-err" /><button type="button" class="x" aria-label="Clear" onclick="clearAwb()"><svg class="i"><use href="#x"/></svg></button></label>
       <div id="awb-err" class="err" role="alert" hidden></div>
       <button id="go" type="submit" class="go"><svg class="i"><use href="#search"/></svg><span>Track Shipment</span><svg class="i"><use href="#arrow"/></svg></button>
     </form>
-    <p class="trk-note"><svg class="i"><use href="#info"/></svg><span>Your AWB (waybill) number is on your Blue Dart receipt or in your shipping confirmation. It is usually 11 digits.</span></p>
+    <p class="trk-note"><svg class="i"><use href="#info"/></svg><span id="trk-hint">Your AWB (waybill) number is on your Blue Dart receipt or in your shipping confirmation. It is usually 11 digits.</span></p>
   </section>
   <section class="trk-out" id="out" aria-live="polite">
     <div class="card trk-empty">
@@ -2270,7 +2503,27 @@ function loader(on) {
 }
 function showErr(msg) { $("awb-err").textContent = msg; $("awb-err").hidden = !msg; $("awb").setAttribute("aria-invalid", msg ? "true" : "false"); }
 function clearAwb() { $("awb").value = ""; showErr(""); $("awb").focus(); }
+const CARRIERS = {
+  bluedart: { name:"Blue Dart", api:"/api/bluedart/track", sub:"Enter your Blue Dart AWB number to check your shipment status.", ph:"e.g. 76662235090", mode:"numeric",
+    hint:"Your AWB (waybill) number is on your Blue Dart receipt or in your shipping confirmation. It is usually 11 digits." },
+  dtdc: { name:"DTDC", api:"/api/dtdc/track", sub:"Enter your DTDC consignment number to check your shipment status.", ph:"e.g. D12345678", mode:"text",
+    hint:"Your DTDC consignment (AWB) number is on your DTDC receipt or in your shipping confirmation. It can contain letters and digits." },
+};
+let carrier = "bluedart";
+function setCarrier(c, keep) {
+  carrier = CARRIERS[c] ? c : "bluedart";
+  document.querySelectorAll("[data-carrier]").forEach(b => b.setAttribute("aria-checked", String(b.dataset.carrier === carrier)));
+  const k = CARRIERS[carrier];
+  $("trk-sub").textContent = k.sub; $("trk-hint").textContent = k.hint; $("awb").placeholder = k.ph; $("awb").inputMode = k.mode;
+  if (!keep) { showErr(""); }
+}
 function validate(v) {
+  if (carrier === "dtdc") {
+    if (!v) return "Please enter your DTDC consignment number.";
+    if (/[^A-Za-z0-9]/.test(v)) return "Consignment numbers contain only letters and digits. Please remove symbols.";
+    if (v.length < 8 || v.length > 15) return "Please check the number. DTDC consignment numbers are 8 to 15 characters.";
+    return "";
+  }
   if (!v) return "Please enter your Blue Dart AWB number.";
   if (/[^0-9]/.test(v)) return "AWB numbers contain digits only. Please remove letters or symbols.";
   if (v.length < 8 || v.length > 14) return "Please check the number. Blue Dart AWB numbers are usually 11 digits.";
@@ -2279,7 +2532,8 @@ function validate(v) {
 
 async function track(fromUrl) {
   if (busy) return;
-  const awb = $("awb").value.replace(/[\s-]/g, "");
+  let awb = $("awb").value.replace(/[\s-]/g, "");
+  if (carrier === "dtdc") awb = awb.toUpperCase();
   $("awb").value = awb;
   const bad = validate(awb);
   showErr(bad);
@@ -2289,7 +2543,7 @@ async function track(fromUrl) {
   let data, status = 0;
   try {
     const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 30000);
-    const res = await fetch(`/api/bluedart/track?awb=${encodeURIComponent(awb)}`, { headers: { Accept: "application/json" }, signal: ctrl.signal });
+    const res = await fetch(`${CARRIERS[carrier].api}?awb=${encodeURIComponent(awb)}`, { headers: { Accept: "application/json" }, signal: ctrl.signal });
     clearTimeout(timer); status = res.status;
     data = await res.json().catch(() => ({ ok:false, error_type:"unavailable", message:"The tracking service returned an unexpected response." }));
   } catch (e) {
@@ -2297,7 +2551,7 @@ async function track(fromUrl) {
   }
   await wait;
   busy = false; $("go").disabled = false; loader(false);
-  if (data.ok) { renderResult(data); if (!fromUrl) history.replaceState(null, "", `/track?awb=${awb}`); }
+  if (data.ok) { renderResult(data); if (!fromUrl) history.replaceState(null, "", `/track?courier=${carrier}&awb=${awb}`); }
   else if (data.error_type === "validation") showErr(data.message);
   else renderError(awb, data);
   if (innerWidth < 1024) $("out").scrollIntoView({ behavior:"smooth", block:"start" });
@@ -2308,7 +2562,7 @@ function renderError(awb, d) {
   const title = d.error_type === "not_found" ? "AWB not found"
     : d.error_type === "no_info" ? "No tracking updates yet"
     : d.error_type === "rate_limited" ? "Please wait a moment"
-    : "We couldn't reach Blue Dart right now";
+    : `We couldn't reach ${CARRIERS[carrier].name} right now`;
   const extra = nf ? "" : `<p>This is a problem with the tracking service, not with your shipment. Your parcel's status has not been checked.</p>`;
   $("out").innerHTML = `<div class="card err-card ${nf ? "nf" : "api"}"><span class="medal">${icon(nf ? "info" : "warn")}</span><div><h2>${esc(title)}</h2><p>${esc(d.message || "Please try again.")}</p>${extra}
     <div class="again"><button type="button" class="small-btn" onclick="retry()">${icon("reset")}Try again</button><button type="button" class="small-btn" onclick="another()">Track another AWB</button></div></div></div>`;
@@ -2345,8 +2599,9 @@ function renderResult(d) {
 const NAMES = { booked:"Booked", picked_up:"Picked up", at_destination:"At destination", out_for_delivery:"Out for delivery", delivered:"Delivered", attempted:"Attempted", exception:"Exception", on_hold:"On hold", returned:"Returned" };
 const stageName = k => NAMES[k] || "";
 
-const start = new URLSearchParams(location.search).get("awb");
-if (start) { $("awb").value = start.replace(/[^0-9]/g, "").slice(0, 14); track(true); }
+const qs = new URLSearchParams(location.search), start = qs.get("awb");
+setCarrier(qs.get("courier") === "dtdc" ? "dtdc" : "bluedart", true);
+if (start) { $("awb").value = (carrier === "dtdc" ? start.replace(/[^A-Za-z0-9]/g, "").toUpperCase() : start.replace(/[^0-9]/g, "")).slice(0, 15); track(true); }
 </script>
 </body>
 </html>
